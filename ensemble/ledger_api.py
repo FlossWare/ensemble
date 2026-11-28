@@ -22,9 +22,9 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from ledger.core import (MEDIA_APPEND_RESULT, MEDIA_ERROR, MEDIA_EXPORT,
+from ledger_sqlite.core import (MEDIA_APPEND_RESULT, MEDIA_ERROR, MEDIA_EXPORT,
                          MEDIA_RECORD, MEDIA_RECORDS, LedgerError)
-from ledger.store import SqliteLedgerStore
+from ledger_sqlite.store import SqliteLedgerStore
 
 QUEUE_NAMESPACE = "ensemble.queue"
 
