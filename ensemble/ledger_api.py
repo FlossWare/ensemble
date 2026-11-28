@@ -19,7 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from ledger_python.core import (MEDIA_APPEND_RESULT, MEDIA_ERROR, MEDIA_EXPORT,
@@ -81,17 +82,25 @@ def mount_ledger_routes(app: FastAPI, store: SqliteLedgerStore) -> None:
                             media_type=MEDIA_ERROR)
 
     @app.post("/api/v1/records", tags=["ledger"])
+    async def _json_body(request: Request):
+        try:
+            return await request.json()
+        except Exception as exc:
+            raise LedgerError("invalid_json",
+                              "request body is not valid JSON", 400) from exc
+
     async def ledger_append(request: Request):
         _check_content_type(request)
         _check_accept(request, (MEDIA_APPEND_RESULT, MEDIA_RECORD))
-        body = await request.json()
+        body = await _json_body(request)
         if isinstance(body, list):
-            results = store.append_batch(body)
+            results = await run_in_threadpool(store.append_batch, body)
             return JSONResponse(status_code=201, media_type=MEDIA_RECORDS,
                                 content={"ok": True, "records": results})
         expected = body.get("expected_stream_sequence") \
             if isinstance(body, dict) else None
-        result = store.append(body, expected_stream_sequence=expected)
+        result = await run_in_threadpool(store.append, body,
+                                         expected_stream_sequence=expected)
         existing = result.pop("_existing", False)
         return JSONResponse(
             status_code=200 if existing else 201,
@@ -102,7 +111,7 @@ def mount_ledger_routes(app: FastAPI, store: SqliteLedgerStore) -> None:
     async def ledger_get(record_id: str, request: Request):
         _check_accept(request, (MEDIA_RECORD,))
         return JSONResponse(status_code=200, media_type=MEDIA_RECORD,
-                            content=store.get(record_id))
+                            content=await run_in_threadpool(store.get, record_id))
 
     @app.get("/api/v1/records", tags=["ledger"])
     async def ledger_read(namespace: str | None = None,
@@ -119,8 +128,8 @@ def mount_ledger_routes(app: FastAPI, store: SqliteLedgerStore) -> None:
                 namespace, stream_id, after_sequence=after_sequence,
                 through_sequence=through_sequence, limit=limit, cursor=cursor)
         elif namespace is not None or stream_id is not None:
-            raise HTTPException(status_code=400,
-                                detail="namespace and stream_id must be supplied together")
+            raise LedgerError("invalid_request",
+                              "namespace and stream_id must be supplied together", 400)
         else:
             result = store.read_positions(
                 after_position=after_position,
@@ -135,13 +144,14 @@ def mount_ledger_routes(app: FastAPI, store: SqliteLedgerStore) -> None:
         _check_accept(request, (MEDIA_EXPORT,))
         return JSONResponse(
             status_code=200, media_type=MEDIA_EXPORT,
-            content=store.export(namespace=namespace, stream_id=stream_id,
+            content=await run_in_threadpool(
+                store.export, namespace=namespace, stream_id=stream_id,
                                  after_position=after_position))
 
     @app.post("/api/v1/import", tags=["ledger"])
     async def ledger_import(request: Request):
         _check_content_type(request)
-        document = await request.json()
+        document = await _json_body(request)
         return JSONResponse(
             status_code=200, media_type=MEDIA_APPEND_RESULT,
-            content=store.import_records(document))
+            content=await run_in_threadpool(store.import_records, document))
