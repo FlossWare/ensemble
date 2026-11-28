@@ -1,0 +1,124 @@
+"""Ledger v1 REST surface and audit wiring for Ensemble.
+
+Mounts the FlossWare Ledger v1 contract (specification at
+FlossWare/ledger) into Ensemble's single application: append, read,
+export, and import over an append-only record history, backed by the
+stdlib SQLite reference store. Ensemble's queue lifecycle writes audit
+records here, giving campaign operations a portable, replayable
+history — the first real consumer of the ledger contract.
+
+The ledger database is a sibling file of Ensemble's main database
+(ensemble-ledger.db) so record history stays independent of the
+application schema and its migrations.
+"""
+from __future__ import annotations
+
+import os
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+
+from ledger.core import (MEDIA_APPEND_RESULT, MEDIA_ERROR, MEDIA_EXPORT,
+                         MEDIA_RECORD, MEDIA_RECORDS, LedgerError)
+from ledger.store import SqliteLedgerStore
+
+QUEUE_NAMESPACE = "ensemble.queue"
+
+
+def create_ledger_store(database_url: str | None = None) -> SqliteLedgerStore:
+    from .config import resolve_database_url
+    resolved = resolve_database_url(database_url)
+    # resolve_database_url returns a sqlite+aiosqlite URL; the ledger store
+    # is stdlib sqlite3 and takes a plain filesystem path.
+    path = resolved.split("///", 1)[1] if "///" in resolved else resolved
+    ledger_path = str(Path(path).with_name(
+        Path(path).stem + "-ledger.db"))
+    return SqliteLedgerStore(ledger_path, ledger_id="ensemble")
+
+
+def audit_queue_event(store: SqliteLedgerStore, lane: str, event: str,
+                      detail: dict[str, Any]) -> None:
+    """Append one queue-lifecycle audit record (best-effort by callers)."""
+    store.append({
+        "record_id": str(uuid.uuid4()),
+        "namespace": QUEUE_NAMESPACE,
+        "stream_id": f"lane/{lane}",
+        "event_type": f"queue.{event}",
+        "event_version": 1,
+        "occurred_at": datetime.now(timezone.utc).isoformat(
+            timespec="milliseconds").replace("+00:00", "Z"),
+        "payload": detail,
+        "metadata": {},
+    })
+
+
+def mount_ledger_routes(app: FastAPI, store: SqliteLedgerStore) -> None:
+    @app.exception_handler(LedgerError)
+    async def _ledger_error(request: Request, exc: LedgerError):
+        return JSONResponse(status_code=exc.status,
+                            content=exc.representation(),
+                            media_type=MEDIA_ERROR)
+
+    @app.post("/api/v1/records", tags=["ledger"])
+    async def ledger_append(request: Request):
+        body = await request.json()
+        if isinstance(body, list):
+            results = store.append_batch(body)
+            return JSONResponse(status_code=201, media_type=MEDIA_RECORDS,
+                                content={"ok": True, "records": results})
+        expected = body.get("expected_stream_sequence") \
+            if isinstance(body, dict) else None
+        result = store.append(body, expected_stream_sequence=expected)
+        existing = result.pop("_existing", False)
+        return JSONResponse(
+            status_code=200 if existing else 201,
+            media_type=MEDIA_APPEND_RESULT,
+            content={"ok": True, "existing": existing, "record": result})
+
+    @app.get("/api/v1/records/{record_id}", tags=["ledger"])
+    async def ledger_get(record_id: str):
+        return JSONResponse(status_code=200, media_type=MEDIA_RECORD,
+                            content=store.get(record_id))
+
+    @app.get("/api/v1/records", tags=["ledger"])
+    async def ledger_read(namespace: str | None = None,
+                          stream_id: str | None = None,
+                          after_sequence: int = 0,
+                          through_sequence: int | None = None,
+                          after_position: int = 0,
+                          through_position: int | None = None,
+                          limit: int | None = None,
+                          cursor: str | None = None):
+        if namespace is not None and stream_id is not None:
+            result = store.read_stream(
+                namespace, stream_id, after_sequence=after_sequence,
+                through_sequence=through_sequence, limit=limit, cursor=cursor)
+        elif namespace is not None or stream_id is not None:
+            raise HTTPException(status_code=400,
+                                detail="namespace and stream_id must be supplied together")
+        else:
+            result = store.read_positions(
+                after_position=after_position,
+                through_position=through_position, limit=limit, cursor=cursor)
+        return JSONResponse(status_code=200, media_type=MEDIA_RECORDS,
+                            content=result)
+
+    @app.get("/api/v1/export", tags=["ledger"])
+    async def ledger_export(namespace: str | None = None,
+                            stream_id: str | None = None,
+                            after_position: int = 0):
+        return JSONResponse(
+            status_code=200, media_type=MEDIA_EXPORT,
+            content=store.export(namespace=namespace, stream_id=stream_id,
+                                 after_position=after_position))
+
+    @app.post("/api/v1/import", tags=["ledger"])
+    async def ledger_import(request: Request):
+        document = await request.json()
+        return JSONResponse(
+            status_code=200, media_type=MEDIA_APPEND_RESULT,
+            content=store.import_records(document))

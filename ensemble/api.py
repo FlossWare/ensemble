@@ -46,6 +46,7 @@ from .thompson_store import ThompsonStore, SqliteThompsonStore, InMemoryThompson
 from .learning_store import LearningStore, SqliteLearningStore, InMemoryLearningStore
 from .reclamation import ReclamationStore, SqliteReclamationStore, InMemoryReclamationStore
 from .queue_store import QueueStore, SqliteQueueStore, InMemoryQueueStore
+from .ledger_api import audit_queue_event, create_ledger_store, mount_ledger_routes
 from .rebuild import IndexGenerationBuilder
 from .config import settings_from_env, resolve_database_url
 from .partitioning import partition_scope_middleware
@@ -235,6 +236,10 @@ def create_app(
         else SqliteQueueStore(database_url)
     )
 
+    # The ledger is always durable (append-only history must survive);
+    # test deployments get a database file beside whatever they use.
+    active_ledger_store = create_ledger_store(database_url)
+
     async def reclaim_due_sources() -> int:
         jobs = await active_reclamation_store.claim_due(100)
         for job in jobs:
@@ -300,6 +305,7 @@ def create_app(
                     pass
                 await active_reclamation_store.close()
                 await active_queue_store.close()
+                active_ledger_store.close()
                 await active_transcript_store.close()
         finally:
             await active_learning_store.close()
@@ -319,6 +325,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.middleware("http")(partition_scope_middleware)
+    mount_ledger_routes(app, active_ledger_store)
 
     def openapi_with_partition_auth():
         if app.openapi_schema:
@@ -713,7 +720,7 @@ def create_app(
             "status": "ready",
             "persistence": "durable",
             "embeddings": embeddings.available,
-            "capabilities": ["documents", "search", "lexical", "hybrid", "chunking", "embeddings", "vector", "index", "knowledge", "tokenization", "intent", "ranking", "reranking", "graph", "entities", "memory", "context", "ga", "thompson", "learning", "queue"],
+            "capabilities": ["documents", "search", "lexical", "hybrid", "chunking", "embeddings", "vector", "index", "knowledge", "tokenization", "intent", "ranking", "reranking", "graph", "entities", "memory", "context", "ga", "thompson", "learning", "queue", "ledger"],
         }
 
     @app.get("/api/v1/queue/health", tags=["queue"])
@@ -767,6 +774,13 @@ def create_app(
             raise HTTPException(status_code=400, detail="result must be an object")
         completed = await active_queue_store.complete(
             ids, claim_token=claim_token, result=result)
+        if completed:
+            try:
+                audit_queue_event(active_ledger_store,
+                                  body.get("lane") or "unknown", "completed",
+                                  {"count": completed, "ids": ids, "result": result})
+            except Exception:
+                pass  # audit is best-effort; queue semantics win
         return {"ok": True, "completed": completed}
 
     @app.post("/api/v1/queue/claims/fail", tags=["queue"])
@@ -782,6 +796,13 @@ def create_app(
             raise HTTPException(status_code=400, detail="reason must be a string of at most 4096 characters")
         released = await active_queue_store.fail(
             ids, claim_token=claim_token, reason=reason)
+        if released:
+            try:
+                audit_queue_event(active_ledger_store,
+                                  body.get("lane") or "unknown", "failed",
+                                  {"count": released, "ids": ids, "reason": reason})
+            except Exception:
+                pass  # audit is best-effort; queue semantics win
         return {"ok": True, "released": released}
 
     @app.get("/api/v1/queue/stats", tags=["queue"])
