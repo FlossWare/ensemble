@@ -10,6 +10,7 @@ host); that failure mode is structurally impossible here.
 """
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 from uuid import uuid4
@@ -38,6 +39,7 @@ queue_items = Table(
     Column("max_attempts", Integer, nullable=False, default=3),
     Column("claim_token", String(36), nullable=True),
     Column("claimed_at", DateTime(timezone=True), nullable=True),
+    Column("claim_expires_at", DateTime(timezone=True), nullable=True),
     Column("result", JSON, nullable=True),
     Column("fail_reason", Text, nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
@@ -85,6 +87,12 @@ class SqliteQueueStore:
         self._owns_engine = True
 
     def attach_engine(self, engine: AsyncEngine) -> None:
+        if self._owns_engine:
+            import asyncio
+            try:
+                asyncio.get_running_loop().create_task(self._engine.dispose())
+            except RuntimeError:
+                pass  # no loop: caller disposes; leak noted in review
         self._engine = engine
         self._owns_engine = False
 
@@ -117,14 +125,17 @@ class SqliteQueueStore:
         if limit <= 0:
             return []
         now = _now()
-        cutoff = now - timedelta(seconds=claim_timeout_seconds)
         token = uuid4().hex
         async with self._engine.begin() as conn:
             # Recover expired claims first, so a crashed worker's items
-            # return to the pool: increment attempts for everything
-            # expired, terminally fail the exhausted, release the rest.
+            # return to the pool. Expiry is judged per row against the
+            # lease the CLAIMING call recorded (claim_expires_at), never
+            # against the current caller's lease length: a short-lease
+            # claim on one lane must not expire another lane's long
+            # leases (review finding, 2026-11-28).
             expired = and_(queue_items.c.state == "claimed",
-                           queue_items.c.claimed_at < cutoff)
+                           queue_items.c.claim_expires_at.is_not(None),
+                           queue_items.c.claim_expires_at < now)
             await conn.execute(
                 update(queue_items).values(attempts=queue_items.c.attempts + 1)
                 .where(expired))
@@ -152,7 +163,9 @@ class SqliteQueueStore:
                 return []
             await conn.execute(
                 update(queue_items).values(
-                    state="claimed", claim_token=token, claimed_at=now)
+                    state="claimed", claim_token=token, claimed_at=now,
+                    claim_expires_at=now + timedelta(
+                        seconds=claim_timeout_seconds))
                 .where(queue_items.c.id.in_(ids),
                        queue_items.c.state == "pending"))
             claimed = (await conn.execute(
@@ -175,7 +188,7 @@ class SqliteQueueStore:
         async with self._engine.begin() as conn:
             res = await conn.execute(
                 update(queue_items).values(
-                    state="done", claim_token=None, claimed_at=None,
+                    state="done", claim_token=None, claimed_at=None, claim_expires_at=None,
                     result=result, completed_at=now)
                 .where(queue_items.c.id.in_(ids),
                        queue_items.c.state == "claimed",
@@ -199,7 +212,7 @@ class SqliteQueueStore:
                        queue_items.c.claim_token == claim_token))
             res = await conn.execute(
                 update(queue_items).values(
-                    state="failed", claim_token=None, claimed_at=None,
+                    state="failed", claim_token=None, claimed_at=None, claim_expires_at=None,
                     fail_reason=reason, completed_at=now)
                 .where(queue_items.c.id.in_(ids),
                        queue_items.c.state == "claimed",
@@ -208,7 +221,7 @@ class SqliteQueueStore:
             released = res.rowcount
             res = await conn.execute(
                 update(queue_items).values(
-                    state="pending", claim_token=None, claimed_at=None,
+                    state="pending", claim_token=None, claimed_at=None, claim_expires_at=None,
                     fail_reason=reason)
                 .where(queue_items.c.id.in_(ids),
                        queue_items.c.state == "claimed",
@@ -260,7 +273,8 @@ class InMemoryQueueStore:
         now = _now()
         cutoff = now - timedelta(seconds=claim_timeout_seconds)
         for item in self._items.values():
-            if item["state"] == "claimed" and item["claimed_at"] < cutoff:
+            if (item["state"] == "claimed" and item.get("claim_expires_at")
+                    and item["claim_expires_at"] < now):
                 item["attempts"] += 1
                 item["state"] = ("failed"
                                  if item["attempts"] >= item["max_attempts"]
@@ -278,6 +292,8 @@ class InMemoryQueueStore:
             item["state"] = "claimed"
             item["claim_token"] = token
             item["claimed_at"] = now
+            item["claim_expires_at"] = now + timedelta(
+                seconds=claim_timeout_seconds)
         return [{k: item[k] for k in
                  ("id", "lane", "priority", "attempts", "max_attempts",
                   "claim_token", "payload")}
