@@ -43,6 +43,11 @@ class InternalRestClient:
             headers["x-ensemble-partition"] = scope.partition_id
         if "x-correlation-id" not in headers and scope.correlation_id:
             headers["x-correlation-id"] = scope.correlation_id
+        # Marks calls made by Ensemble's own journaled flows. Raw write
+        # routes reject external client writes while a rebuild candidate
+        # is building but must keep serving as the internal cleanup
+        # transport (2026-11-28 review findings 2/3).
+        headers["x-ensemble-internal"] = "1"
         return headers
 
     async def request(

@@ -45,6 +45,7 @@ from .thompson import select_model as thompson_select_model
 from .thompson_store import ThompsonStore, SqliteThompsonStore, InMemoryThompsonStore
 from .learning_store import LearningStore, SqliteLearningStore, InMemoryLearningStore
 from .reclamation import ReclamationStore, SqliteReclamationStore, InMemoryReclamationStore
+from .queue_store import QueueStore, SqliteQueueStore, InMemoryQueueStore
 from .rebuild import IndexGenerationBuilder
 from .config import settings_from_env, resolve_database_url
 from .partitioning import partition_scope_middleware
@@ -178,6 +179,7 @@ def create_app(
     thompson_store: ThompsonStore | None = None,
     learning_store: LearningStore | None = None,
     transcript_store: TranscriptCheckpointStore | None = None,
+    queue_store: QueueStore | None = None,
 ) -> FastAPI:
     database_url = resolve_database_url(database_url)
     document_store = store or SqlDocumentStore(database_url)
@@ -226,6 +228,11 @@ def create_app(
     active_reclamation_store = (
         InMemoryReclamationStore() if isinstance(document_store, InMemoryDocumentStore)
         else SqliteReclamationStore(database_url)
+    )
+
+    active_queue_store = queue_store or (
+        InMemoryQueueStore() if isinstance(document_store, InMemoryDocumentStore)
+        else SqliteQueueStore(database_url)
     )
 
     async def reclaim_due_sources() -> int:
@@ -281,6 +288,7 @@ def create_app(
             await active_transcript_store.initialize()
             await active_transcript_store.recover_interrupted()
             await active_reclamation_store.initialize()
+            await active_queue_store.initialize()
             worker_task = asyncio.create_task(reclamation_worker())
             try:
                 yield
@@ -291,6 +299,7 @@ def create_app(
                 except asyncio.CancelledError:
                     pass
                 await active_reclamation_store.close()
+                await active_queue_store.close()
                 await active_transcript_store.close()
         finally:
             await active_learning_store.close()
@@ -619,21 +628,35 @@ def create_app(
                     "target": "vector:" + name, "error": type(exc).__name__,
                 })
         if not cleanup["failed"]:
-            active_generation = await active_generation_id()
             source = await active_index_store.get_source(source_id)
-            if active_generation is not None and source is not None:
+            if source is not None:
+                # The journal acknowledgement is UNCONDITIONAL: an
+                # unacknowledged tombstone row is inherited by every future
+                # rebuild and permanently blocks fence acquisition. The
+                # bootstrap generation-0001 never satisfies the
+                # verified-active helper, so guarding the ack on it bricked
+                # the first rebuild on any deployment that had ever
+                # tombstoned a source (review finding, 2026-11-28).
                 try:
-                    await document_store.tombstone_generation_source(active_generation, source_id)
-                    await active_knowledge_store.tombstone_generation_source(active_generation, source_id)
-                    await active_vector_store.tombstone_generation_source(active_generation, source_id)
                     await active_index_store.acknowledge_generation_change(
                         source_id, source["high_sequence"], True,
                     )
-                    cleanup["completed"].append("active_generation")
+                    cleanup["completed"].append("generation_journal")
                 except Exception as exc:
                     cleanup["failed"].append({
-                        "target": "active_generation", "error": type(exc).__name__,
+                        "target": "generation_journal", "error": type(exc).__name__,
                     })
+                active_generation = await active_generation_id()
+                if active_generation is not None:
+                    try:
+                        await document_store.tombstone_generation_source(active_generation, source_id)
+                        await active_knowledge_store.tombstone_generation_source(active_generation, source_id)
+                        await active_vector_store.tombstone_generation_source(active_generation, source_id)
+                        cleanup["completed"].append("active_generation")
+                    except Exception as exc:
+                        cleanup["failed"].append({
+                            "target": "active_generation", "error": type(exc).__name__,
+                        })
         if cleanup["failed"]:
             cleanup["status"] = "partial"
             cleanup["retryable"] = True
@@ -690,8 +713,81 @@ def create_app(
             "status": "ready",
             "persistence": "durable",
             "embeddings": embeddings.available,
-            "capabilities": ["documents", "search", "lexical", "hybrid", "chunking", "embeddings", "vector", "index", "knowledge", "tokenization", "intent", "ranking", "reranking", "graph", "entities", "memory", "context", "ga", "thompson", "learning"],
+            "capabilities": ["documents", "search", "lexical", "hybrid", "chunking", "embeddings", "vector", "index", "knowledge", "tokenization", "intent", "ranking", "reranking", "graph", "entities", "memory", "context", "ga", "thompson", "learning", "queue"],
         }
+
+    @app.get("/api/v1/queue/health", tags=["queue"])
+    async def queue_health():
+        return {"status": "ok", "service": "queue"}
+
+    @app.post("/api/v1/queue/items", tags=["queue"])
+    async def queue_enqueue(body: dict):
+        items = body.get("items")
+        lane = body.get("lane")
+        if not isinstance(items, list) or not items:
+            raise HTTPException(status_code=400, detail="items must be a non-empty list")
+        if not isinstance(lane, str) or not lane or len(lane) > 64:
+            raise HTTPException(status_code=400, detail="lane must be a non-empty string of at most 64 characters")
+        priority = body.get("priority", 100)
+        max_attempts = body.get("max_attempts", 3)
+        if not isinstance(priority, int) or not isinstance(max_attempts, int) or max_attempts < 1:
+            raise HTTPException(status_code=400, detail="priority must be an int and max_attempts a positive int")
+        try:
+            enqueued = await active_queue_store.enqueue(
+                items, lane=lane, priority=priority, max_attempts=max_attempts)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"items must be JSON-serializable objects: {exc}") from exc
+        return {"ok": True, "enqueued": enqueued}
+
+    @app.post("/api/v1/queue/claims", tags=["queue"])
+    async def queue_claim(body: dict):
+        lane = body.get("lane")
+        if not isinstance(lane, str) or not lane:
+            raise HTTPException(status_code=400, detail="lane must be a non-empty string")
+        limit = body.get("limit", 50)
+        if not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise HTTPException(status_code=400, detail="limit must be an int between 1 and 1000")
+        claim_timeout = body.get("claim_timeout_seconds", 600)
+        if not isinstance(claim_timeout, int) or not 0 <= claim_timeout <= 86400:
+            raise HTTPException(status_code=400, detail="claim_timeout_seconds must be an int between 0 and 86400")
+        claimed = await active_queue_store.claim(
+            lane=lane, limit=limit, claim_timeout_seconds=claim_timeout)
+        return {"ok": True, "items": claimed}
+
+    @app.post("/api/v1/queue/claims/complete", tags=["queue"])
+    async def queue_complete(body: dict):
+        ids = body.get("ids")
+        claim_token = body.get("claim_token")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, int) for i in ids):
+            raise HTTPException(status_code=400, detail="ids must be a non-empty list of ints")
+        if not isinstance(claim_token, str) or not claim_token:
+            raise HTTPException(status_code=400, detail="claim_token must be a non-empty string")
+        result = body.get("result")
+        if result is not None and not isinstance(result, dict):
+            raise HTTPException(status_code=400, detail="result must be an object")
+        completed = await active_queue_store.complete(
+            ids, claim_token=claim_token, result=result)
+        return {"ok": True, "completed": completed}
+
+    @app.post("/api/v1/queue/claims/fail", tags=["queue"])
+    async def queue_fail(body: dict):
+        ids = body.get("ids")
+        claim_token = body.get("claim_token")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, int) for i in ids):
+            raise HTTPException(status_code=400, detail="ids must be a non-empty list of ints")
+        if not isinstance(claim_token, str) or not claim_token:
+            raise HTTPException(status_code=400, detail="claim_token must be a non-empty string")
+        reason = body.get("reason", "")
+        if not isinstance(reason, str) or len(reason) > 4096:
+            raise HTTPException(status_code=400, detail="reason must be a string of at most 4096 characters")
+        released = await active_queue_store.fail(
+            ids, claim_token=claim_token, reason=reason)
+        return {"ok": True, "released": released}
+
+    @app.get("/api/v1/queue/stats", tags=["queue"])
+    async def queue_stats(lane: str | None = None):
+        stats = await active_queue_store.stats(lane=lane)
+        return {"ok": True, "stats": stats}
 
     @app.get("/api/v1/embeddings/health", tags=["embeddings"])
     async def embeddings_health():
@@ -834,11 +930,30 @@ def create_app(
             raise HTTPException(status_code=404, detail="unknown record")
         return {"ok": True, "record": record}
 
+    async def _assert_raw_writes_allowed(request: Request | None, operation: str) -> None:
+        """Raw (un-journaled) write routes must fail closed while a rebuild
+        candidate is building: writes that bypass the Index journal never
+        reach the candidate's copy passes, so acknowledging them during a
+        build silently loses them at cutover — or, for direct tombstones,
+        resurrects deleted content (review findings 2/3, 2026-11-28).
+        Internal calls from Ensemble's own journaled flows carry the
+        internal marker and remain the cleanup transport."""
+        if request is not None and request.headers.get("x-ensemble-internal") == "1":
+            return
+        status = await active_index_store.generation_status()
+        if any(g.get("state") == "building" for g in status.get("generations", [])):
+            raise HTTPException(
+                status_code=409,
+                detail=f"{operation} is rejected while an index generation rebuild is building; "
+                       "use the Index-journaled routes (/api/v1/index/revisions, "
+                       "/api/v1/index/tombstones) or wait for the rebuild to activate or abort")
+
     @app.post("/api/v1/knowledge/sources/tombstone", tags=["knowledge"])
-    async def knowledge_source_tombstone(payload: dict[str, Any]):
+    async def knowledge_source_tombstone(payload: dict[str, Any], request: Request):
         source_id = payload.get("source_id")
         if not isinstance(source_id, str) or not source_id or len(source_id) > 512:
             raise HTTPException(status_code=400, detail="source_id must be a non-empty string of at most 512 characters")
+        await _assert_raw_writes_allowed(request, "knowledge source tombstone")
         try:
             await active_index_store.assert_generation_writes_open()
         except RuntimeError as exc:
@@ -863,10 +978,11 @@ def create_app(
         )
 
     @app.post("/api/v1/documents/sources/tombstone", tags=["documents"])
-    async def documents_source_tombstone(payload: dict[str, Any]):
+    async def documents_source_tombstone(payload: dict[str, Any], request: Request):
         source_id = payload.get("source_id")
         if not isinstance(source_id, str) or not source_id or len(source_id) > 512:
             raise HTTPException(status_code=400, detail="source_id must be a non-empty string of at most 512 characters")
+        await _assert_raw_writes_allowed(request, "documents source tombstone")
         try:
             await active_index_store.assert_generation_writes_open()
         except RuntimeError as exc:
@@ -878,7 +994,8 @@ def create_app(
         return {"ok": True, "source_id": source_id}
 
     @app.post("/api/v1/documents/records", tags=["documents"])
-    async def documents_ingest(payload: dict[str, Any]):
+    async def documents_ingest(payload: dict[str, Any], request: Request):
+        await _assert_raw_writes_allowed(request, "raw document ingest")
         try:
             document = DocumentIn.model_validate(payload.get("document", {}))
             result = await documents.ingest(
@@ -1209,8 +1326,9 @@ def create_app(
         return {"ok": True, "found": await active_vector_store.existing(name, ids)}
 
     @app.put("/api/v1/vector/collections/{name}/records", tags=["vector"])
-    async def vector_upsert(name: str, payload: dict[str, Any]):
+    async def vector_upsert(name: str, payload: dict[str, Any], request: Request):
         _validate_vector_collection_name(name)
+        await _assert_raw_writes_allowed(request, "vector upsert")
         ids, vectors = payload.get("ids"), payload.get("embeddings")
         documents_payload, metadatas = payload.get("documents"), payload.get("metadatas")
         if not isinstance(ids, list) or not isinstance(vectors, list) or not isinstance(documents_payload, list):
@@ -1261,8 +1379,9 @@ def create_app(
         return {"ok": True, "upserted": count}
 
     @app.patch("/api/v1/vector/collections/{name}/records/metadata", tags=["vector"])
-    async def vector_metadata(name: str, payload: dict[str, Any]):
+    async def vector_metadata(name: str, payload: dict[str, Any], request: Request):
         _validate_vector_collection_name(name)
+        await _assert_raw_writes_allowed(request, "vector metadata patch")
         ids, metadatas = payload.get("ids"), payload.get("metadatas")
         if not isinstance(ids, list) or not isinstance(metadatas, list) or not ids or len(ids) != len(metadatas) or len(ids) > 256:
             raise HTTPException(status_code=400, detail="ids and metadatas must be non-empty lists of equal length, at most 256")
@@ -1285,8 +1404,9 @@ def create_app(
         return {"ok": True, "updated": updated}
 
     @app.post("/api/v1/vector/collections/{name}/records/prune", tags=["vector"])
-    async def vector_delete_superseded(name: str, payload: dict[str, Any]):
+    async def vector_delete_superseded(name: str, payload: dict[str, Any], request: Request):
         _validate_vector_collection_name(name)
+        await _assert_raw_writes_allowed(request, "vector prune")
         url, digest = payload.get("url"), payload.get("keep_sha256")
         if not isinstance(url, str) or not url or len(url) > 2048:
             raise HTTPException(status_code=400, detail="url must be a non-empty string of at most 2048 characters")

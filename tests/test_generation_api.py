@@ -262,3 +262,149 @@ def test_generation_cutover_routes_retrieval_and_subsequent_writes(tmp_path):
         })
         assert after_delete.status_code == 200
         assert all(hit["source_id"] != "generation-source-1" for hit in after_delete.json()["results"])
+
+
+def test_generation_api_bootstrap_tombstone_does_not_brick_rebuild(tmp_path):
+    """Regression (2026-11-28 review finding 1): a tombstone issued while
+    the migration-seeded bootstrap generation-0001 is active must be
+    acknowledged, or its unacknowledged journal row is inherited by every
+    rebuild and permanently blocks fence acquisition."""
+    with _client(tmp_path) as client:
+        ingested = client.post("/api/v1/ingest/documents", json={
+            "source_id": "bootstrap-tombstone-source",
+            "revision": 1,
+            "title": "Bootstrap tombstone regression",
+            "content": "Content that will be tombstoned before any rebuild.",
+        })
+        assert ingested.status_code == 201
+
+        # Tombstone while the bootstrap generation is the active baseline
+        # (the normal state until the first successful cutover).
+        tombstoned = client.post("/api/v1/index/tombstones", json={
+            "source_id": "bootstrap-tombstone-source",
+            "revision_sequence": 1,
+        })
+        assert tombstoned.status_code == 200
+
+        created = client.post(
+            "/api/v1/index/generations",
+            json={"generation_id": "generation-bootstrap-regression"},
+        )
+        assert created.status_code == 200
+
+        for capability in ("index", "documents", "vectors", "knowledge", "memory"):
+            response = client.post(
+                f"/api/v1/index/generations/generation-bootstrap-regression/copy/{capability}",
+                json={"page_size": 10},
+            )
+            assert response.status_code == 200
+            assert response.json()["status"] == "complete"
+
+        for capability in ("index", "documents", "vectors", "knowledge", "memory"):
+            response = client.post(
+                f"/api/v1/index/generations/generation-bootstrap-regression/reconcile/{capability}",
+                json={"page_size": 10},
+            )
+            assert response.status_code == 200
+            assert response.json()["status"] == "caught_up"
+
+        fenced = client.post(
+            "/api/v1/index/generations/generation-bootstrap-regression/fence",
+        )
+        assert fenced.status_code == 200, fenced.text
+        assert fenced.json()["generation_id"] == "generation-bootstrap-regression"
+
+
+def test_generation_api_raw_writes_rejected_while_generation_building(tmp_path):
+    """Regression (review finding 2): raw un-journaled write routes must
+    fail closed while a rebuild candidate is building, or acknowledged
+    writes silently vanish at cutover."""
+    with _client(tmp_path) as client:
+        created = client.post("/api/v1/index/generations", json={})
+        assert created.status_code == 200
+
+        # Raw document ingest is rejected during the build...
+        raw = client.post("/api/v1/documents/records", json={
+            "document": {
+                "source_id": "raw-write-source", "revision": 1,
+                "title": "Raw write", "content": "Must not be acknowledged.",
+            },
+        })
+        assert raw.status_code == 409
+
+        # ...as are raw vector upserts, metadata patches, prunes,
+        # and direct (non-Index) source tombstones.
+        upsert = client.put("/api/v1/vector/collections/raw_test/records", json={
+            "ids": ["a"], "embeddings": [[0.1] * 8],
+        })
+        assert upsert.status_code == 409
+        patch = client.patch("/api/v1/vector/collections/raw_test/records/metadata", json={
+            "ids": ["a"], "metadatas": [{"x": 1}],
+        })
+        assert patch.status_code == 409
+        tombstone = client.post("/api/v1/documents/sources/tombstone", json={
+            "source_id": "anything",
+        })
+        assert tombstone.status_code == 409
+        knowledge_tombstone = client.post("/api/v1/knowledge/sources/tombstone", json={
+            "source_id": "anything",
+        })
+        assert knowledge_tombstone.status_code == 409
+
+        # The journaled Index route keeps working (it is the supported
+        # path during a build until the fence is acquired).
+        revision = client.post("/api/v1/index/revisions", json={
+            "source_id": "journaled-during-build", "revision_sequence": 1,
+            "revision_id": "rev-1", "profiles": {"chunking": "window-v1@1"},
+        })
+        assert revision.status_code == 200
+
+
+def test_generation_api_direct_tombstone_cannot_resurrect_at_cutover(tmp_path):
+    """Regression (review finding 3): direct tombstone routes must be
+    unusable while a generation is building, or content deleted through
+    them reappears after cutover because the candidate never saw the
+    delete. With the guard, deletion must go through the authoritative
+    Index tombstone, which journals and reconciles."""
+    with _client(tmp_path) as client:
+        ingested = client.post("/api/v1/ingest/documents", json={
+            "source_id": "resurrection-source", "revision": 1,
+            "title": "Resurrection guard", "content": "Delete me properly.",
+        })
+        assert ingested.status_code == 201
+
+        created = client.post("/api/v1/index/generations", json={})
+        assert created.status_code == 200
+        generation_id = created.json()["generation"]["generation_id"]
+
+        # Direct tombstone during the build is rejected...
+        direct = client.post("/api/v1/documents/sources/tombstone", json={
+            "source_id": "resurrection-source",
+        })
+        assert direct.status_code == 409
+
+        # ...so the caller uses the authoritative journaled route instead.
+        authoritative = client.post("/api/v1/index/tombstones", json={
+            "source_id": "resurrection-source", "revision_sequence": 1,
+        })
+        assert authoritative.status_code == 200
+        assert authoritative.json()["decision"] == "tombstoned"
+
+        for capability in ("index", "documents", "vectors", "knowledge", "memory"):
+            client.post(f"/api/v1/index/generations/{generation_id}/copy/{capability}",
+                        json={"page_size": 10})
+            client.post(f"/api/v1/index/generations/{generation_id}/reconcile/{capability}",
+                        json={"page_size": 10})
+
+        fenced = client.post(f"/api/v1/index/generations/{generation_id}/fence")
+        assert fenced.status_code == 200, fenced.text
+        activated = client.post(f"/api/v1/index/generations/{generation_id}/activate")
+        assert activated.status_code == 200, activated.text
+
+        # The tombstoned content must not reappear after cutover.
+        searched = client.post("/api/v1/search/retrieve", json={
+            "query": "delete me properly", "limit": 10,
+        })
+        assert searched.status_code == 200
+        source_ids = [r.get("source_id") for r in searched.json().get("results", [])]
+        assert "resurrection-source" not in source_ids, source_ids
