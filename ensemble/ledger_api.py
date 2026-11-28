@@ -56,6 +56,23 @@ def audit_queue_event(store: SqliteLedgerStore, lane: str, event: str,
     })
 
 
+def _check_content_type(request: Request) -> None:
+    content_type = request.headers.get("content-type", "").split(";")[0].strip()
+    if content_type and content_type not in (
+            "application/vnd.flossware.ledger-append.v1+json", "application/json"):
+        raise LedgerError("unsupported_media_type",
+                          f"content type {content_type} is not supported", 415)
+
+
+def _check_accept(request: Request, allowed: tuple[str, ...]) -> None:
+    accept = request.headers.get("accept", "")
+    if not accept or "*/*" in accept or "application/*" in accept:
+        return
+    if not any(value in accept for value in allowed):
+        raise LedgerError("not_acceptable",
+                          "no acceptable response media type", 406)
+
+
 def mount_ledger_routes(app: FastAPI, store: SqliteLedgerStore) -> None:
     @app.exception_handler(LedgerError)
     async def _ledger_error(request: Request, exc: LedgerError):
@@ -65,6 +82,8 @@ def mount_ledger_routes(app: FastAPI, store: SqliteLedgerStore) -> None:
 
     @app.post("/api/v1/records", tags=["ledger"])
     async def ledger_append(request: Request):
+        _check_content_type(request)
+        _check_accept(request, (MEDIA_APPEND_RESULT, MEDIA_RECORD))
         body = await request.json()
         if isinstance(body, list):
             results = store.append_batch(body)
@@ -80,7 +99,8 @@ def mount_ledger_routes(app: FastAPI, store: SqliteLedgerStore) -> None:
             content={"ok": True, "existing": existing, "record": result})
 
     @app.get("/api/v1/records/{record_id}", tags=["ledger"])
-    async def ledger_get(record_id: str):
+    async def ledger_get(record_id: str, request: Request):
+        _check_accept(request, (MEDIA_RECORD,))
         return JSONResponse(status_code=200, media_type=MEDIA_RECORD,
                             content=store.get(record_id))
 
@@ -92,7 +112,8 @@ def mount_ledger_routes(app: FastAPI, store: SqliteLedgerStore) -> None:
                           after_position: int = 0,
                           through_position: int | None = None,
                           limit: int | None = None,
-                          cursor: str | None = None):
+                          cursor: str | None = None, request: Request = None):
+        _check_accept(request, (MEDIA_RECORDS,))
         if namespace is not None and stream_id is not None:
             result = store.read_stream(
                 namespace, stream_id, after_sequence=after_sequence,
@@ -108,9 +129,10 @@ def mount_ledger_routes(app: FastAPI, store: SqliteLedgerStore) -> None:
                             content=result)
 
     @app.get("/api/v1/export", tags=["ledger"])
-    async def ledger_export(namespace: str | None = None,
+    async def ledger_export(request: Request, namespace: str | None = None,
                             stream_id: str | None = None,
                             after_position: int = 0):
+        _check_accept(request, (MEDIA_EXPORT,))
         return JSONResponse(
             status_code=200, media_type=MEDIA_EXPORT,
             content=store.export(namespace=namespace, stream_id=stream_id,
@@ -118,6 +140,7 @@ def mount_ledger_routes(app: FastAPI, store: SqliteLedgerStore) -> None:
 
     @app.post("/api/v1/import", tags=["ledger"])
     async def ledger_import(request: Request):
+        _check_content_type(request)
         document = await request.json()
         return JSONResponse(
             status_code=200, media_type=MEDIA_APPEND_RESULT,
