@@ -1680,29 +1680,58 @@ def create_app(
         if not isinstance(items, list) or not items or len(items) > 200:
             raise HTTPException(status_code=400,
                                 detail="items must be a non-empty list of at most 200")
+        # Pre-pass validation (review findings 1/2/5): every item is
+        # checked BEFORE any store write, so a malformed request never
+        # leaves a partially-written batch behind a 400.
+        for item in items:
+            if not isinstance(item, dict):
+                raise HTTPException(status_code=400,
+                                    detail="each item must be an object")
+            source_id = item.get("source_id")
+            revision = item.get("revision")
+            content = item.get("content")
+            origin = item.get("origin") or "document"
+            locator = item.get("locator") or source_id
+            if (not isinstance(source_id, str) or not source_id
+                    or isinstance(revision, bool) or not isinstance(revision, int)
+                    or revision < 1 or not isinstance(content, str)
+                    or not isinstance(origin, str) or len(origin) > 512
+                    or not isinstance(locator, str) or len(locator) > 2048):
+                raise HTTPException(status_code=400,
+                                    detail="each item requires source_id, a positive "
+                                           "integer revision, content, and string "
+                                           "origin/locator")
         linked = 0
         ambiguous = 0
+        truncated_content = 0
         entity_cache: dict[tuple[str, str], Any] = {}
         for item in items:
             source_id = item.get("source_id")
             revision = item.get("revision")
             content = item.get("content")
-            if (not isinstance(source_id, str) or not source_id
-                    or isinstance(revision, bool) or not isinstance(revision, int)
-                    or revision < 1 or not isinstance(content, str)):
-                raise HTTPException(status_code=400,
-                                    detail="each item requires source_id, a positive "
-                                           "integer revision, and content")
             identity = hashlib.sha256(
                 f"{source_id}:{revision}".encode("utf-8")).hexdigest()
-            source_node = await active_graph_store.add_node(
-                "source",
-                {"source_id": source_id, "revision": revision,
-                 "origin": item.get("origin") or "document",
-                 "locator": item.get("locator") or source_id},
-                node_id="source_" + identity)
             try:
-                extracted = extract_entities(content[:1_000_000], source="ingestion")
+                source_node = await active_graph_store.add_node(
+                    "source",
+                    {"source_id": source_id, "revision": revision,
+                     "origin": item.get("origin") or "document",
+                     "locator": item.get("locator") or source_id},
+                    node_id="source_" + identity)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail="source identity conflicts with existing graph "
+                           "data (different origin/locator for the same "
+                           "source revision)") from exc
+            if len(content) > 1_000_000:
+                truncated_content += 1
+            # Extraction is CPU-bound over up to 1MB per item: run it in
+            # a thread so 200-item batches never block the event loop
+            # (review finding 6, none of the workers caught it).
+            try:
+                extracted = await asyncio.to_thread(
+                    extract_entities, content[:1_000_000], "ingestion")
             except (OverflowError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             for candidate in extracted[:500]:
@@ -1746,7 +1775,7 @@ def create_app(
                     edge_id="mention_" + edge_identity)
                 linked += 1
         return {"ok": True, "sources": len(items), "linked": linked,
-                "ambiguous": ambiguous}
+                "ambiguous": ambiguous, "truncated_content": truncated_content}
 
     @app.post("/api/v1/entities/link", tags=["entities"])
     async def link_entities(payload: dict[str, Any]):
