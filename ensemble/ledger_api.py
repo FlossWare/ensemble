@@ -41,10 +41,10 @@ def create_ledger_store(database_url: str | None = None) -> SqliteLedgerStore:
     return SqliteLedgerStore(ledger_path, ledger_id="ensemble")
 
 
-def audit_queue_event(store: SqliteLedgerStore, lane: str, event: str,
-                      detail: dict[str, Any]) -> None:
+async def audit_queue_event(store: SqliteLedgerStore, lane: str, event: str,
+                           detail: dict[str, Any]) -> None:
     """Append one queue-lifecycle audit record (best-effort by callers)."""
-    store.append({
+    await run_in_threadpool(store.append, {
         "record_id": str(uuid.uuid4()),
         "namespace": QUEUE_NAMESPACE,
         "stream_id": f"lane/{lane}",

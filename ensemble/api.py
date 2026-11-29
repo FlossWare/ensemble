@@ -776,7 +776,7 @@ def create_app(
             ids, claim_token=claim_token, result=result)
         if completed:
             try:
-                audit_queue_event(active_ledger_store,
+                await audit_queue_event(active_ledger_store,
                                   body.get("lane") or "unknown", "completed",
                                   {"count": completed, "ids": ids, "result": result})
             except Exception:
@@ -798,7 +798,7 @@ def create_app(
             ids, claim_token=claim_token, reason=reason)
         if released:
             try:
-                audit_queue_event(active_ledger_store,
+                await audit_queue_event(active_ledger_store,
                                   body.get("lane") or "unknown", "failed",
                                   {"count": released, "ids": ids, "reason": reason})
             except Exception:
