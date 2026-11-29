@@ -1355,3 +1355,57 @@ def test_context_assembly_works_without_search_or_memory_dependencies(tmp_path):
         assert result["sources"] == []
         assert result["intent"] is not None
         assert result["degraded"] == []
+
+
+def test_split_queue_db_moves_queue_to_sibling_database(tmp_path, monkeypatch):
+    database = tmp_path / "ensemble.db"
+    database_url = f"sqlite+aiosqlite:///{database}"
+    migration_config = Config("alembic.ini")
+    migration_config.set_main_option("sqlalchemy.url", database_url)
+    command.upgrade(migration_config, "head")
+    monkeypatch.setenv("ENSEMBLE_SPLIT_QUEUE_DB", "1")
+    with TestClient(create_app(database_url=database_url)) as client:
+        response = client.post("/api/v1/queue/items", json={
+            "lane": "content",
+            "items": [{"path": "/tmp/x.json", "source_id": "https://example.test/x"}],
+        })
+        assert response.status_code == 200
+        assert response.json()["enqueued"] == 1
+        stats = client.get("/api/v1/queue/stats").json()["stats"]
+        assert stats["content"]["pending"] == 1
+
+    import sqlite3
+
+    queue_db = tmp_path / "ensemble-queue.db"
+    assert queue_db.exists(), "split mode must create a sibling queue database"
+    con = sqlite3.connect(queue_db)
+    try:
+        rows = con.execute(
+            "SELECT lane, state FROM ensemble_queue_items").fetchall()
+        assert rows == [("content", "pending")]
+    finally:
+        con.close()
+
+    # The main database's queue table (created by alembic 0029) must stay
+    # empty — the split has to move traffic, not duplicate it.
+    con = sqlite3.connect(database)
+    try:
+        assert con.execute(
+            "SELECT COUNT(*) FROM ensemble_queue_items").fetchone()[0] == 0
+    finally:
+        con.close()
+
+
+def test_split_queue_db_ignored_for_in_memory_database(tmp_path, monkeypatch):
+    monkeypatch.setenv("ENSEMBLE_SPLIT_QUEUE_DB", "1")
+    with TestClient(create_app(
+        store=InMemoryDocumentStore(),
+        embedding_provider=_FixedEmbeddingProvider(),
+    )) as client:
+        response = client.post("/api/v1/queue/items", json={
+            "lane": "content", "items": [{"source_id": "https://example.test/y"}],
+        })
+        assert response.status_code == 200
+        stats = client.get("/api/v1/queue/stats").json()["stats"]
+        assert stats["content"]["pending"] == 1
+    assert not (tmp_path / ":memory:-queue").exists()

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import secrets
 import random
@@ -285,14 +286,64 @@ def create_app(
             else SqliteVectorStore(database_url)
         )
 
+    # Split-store deployment for the queue (mirrors the graph split): the
+    # queue gets a sibling database file so claim/complete/fail churn —
+    # constant row rewrites across millions of pending items — never
+    # competes with document ingest for the main DB's single write lock
+    # (the 2026-11-29 campaign degradation: 24.7 GB of inline queue
+    # payloads in the main DB drove per-doc latency from 213 ms to 8 s).
+    queue_database_url = database_url
+    if os.getenv("ENSEMBLE_SPLIT_QUEUE_DB", "").strip() == "1" and queue_database_url:
+        from sqlalchemy.engine import make_url as _queue_make_url
+        _queue_url = _queue_make_url(queue_database_url)
+        _queue_db = _queue_url.database or ""
+        if _queue_db in ("", ":memory:"):
+            # Never derive a sibling file from an in-memory or empty
+            # database path: the queue would silently become a durable
+            # file next to an in-memory deployment (review finding 2).
+            pass
+        else:
+            if _queue_db.endswith(".db"):
+                _queue_db = _queue_db[:-3] + "-queue.db"
+            else:
+                _queue_db = _queue_db + "-queue"
+            # render_as_string, not str(URL): str() masks passwords as
+            # ***, which would break a credentialed URL for the family
+            # backend (review finding 4, latent).
+            queue_database_url = _queue_url.set(
+                database=_queue_db).render_as_string(hide_password=False)
+            # Cutover guard: pending rows in the MAIN database's queue
+            # table stop being served the moment the split takes effect.
+            # They are not migrated (fresh-start deployments replace the
+            # campaign); warn loudly so a mid-campaign flag flip cannot
+            # strand a backlog silently (review finding 1).
+            try:
+                import sqlite3 as _queue_sqlite3
+                _con = _queue_sqlite3.connect(
+                    f"file:{_queue_make_url(database_url).database}?mode=ro", uri=True)
+                try:
+                    _stranded = _con.execute(
+                        "SELECT COUNT(*) FROM ensemble_queue_items "
+                        "WHERE state = 'pending'").fetchone()[0]
+                finally:
+                    _con.close()
+                if _stranded:
+                    logging.getLogger(__name__).warning(
+                        "ENSEMBLE_SPLIT_QUEUE_DB=1: %d pending queue items in "
+                        "the MAIN database are no longer served by this "
+                        "deployment (queue now uses %s); they are not "
+                        "migrated automatically", _stranded, queue_database_url)
+            except Exception:
+                pass  # unreadable/absent main DB table: nothing to strand
+
     queue_backend = os.getenv("ENSEMBLE_QUEUE_BACKEND", "").strip()
     if queue_backend == "family":
         from .queue_family import FamilyQueueStore
-        active_queue_store = queue_store or FamilyQueueStore(database_url)
+        active_queue_store = queue_store or FamilyQueueStore(queue_database_url)
     else:
         active_queue_store = queue_store or (
             InMemoryQueueStore() if isinstance(document_store, InMemoryDocumentStore)
-            else SqliteQueueStore(database_url)
+            else SqliteQueueStore(queue_database_url)
         )
 
     # The ledger is always durable (append-only history must survive);
