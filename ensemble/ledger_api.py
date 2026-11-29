@@ -34,8 +34,10 @@ def create_ledger_store(database_url: str | None = None) -> SqliteLedgerStore:
     from .config import resolve_database_url
     resolved = resolve_database_url(database_url)
     # resolve_database_url returns a sqlite+aiosqlite URL; the ledger store
-    # is stdlib sqlite3 and takes a plain filesystem path.
-    path = resolved.split("///", 1)[1] if "///" in resolved else resolved
+    # is stdlib sqlite3 and takes a plain filesystem path. Parse the URL
+    # rather than splitting strings (hardening from review).
+    from urllib.parse import urlsplit
+    path = urlsplit(resolved).path or resolved
     ledger_path = str(Path(path).with_name(
         Path(path).stem + "-ledger.db"))
     return SqliteLedgerStore(ledger_path, ledger_id="ensemble")
@@ -66,10 +68,29 @@ def _check_content_type(request: Request) -> None:
 
 
 def _check_accept(request: Request, allowed: tuple[str, ...]) -> None:
+    """Media-range parsing per RFC 9110 basics: exact types, type/*,
+    */*, and q=0 exclusion. Substring matching previously accepted
+    unrelated types that merely contained an allowed value."""
     accept = request.headers.get("accept", "")
-    if not accept or "*/*" in accept or "application/*" in accept:
+    if not accept:
         return
-    if not any(value in accept for value in allowed):
+    acceptable = False
+    for part in accept.split(","):
+        entry = part.split(";", 1)
+        media_range = entry[0].strip().lower()
+        if not media_range:
+            continue
+        params = {}
+        for item in entry[1].split(";") if len(entry) > 1 else []:
+            key, _, value = item.strip().partition("=")
+            params[key.strip().lower()] = value.strip()
+        quality = float(params.get("q", "1"))
+        if quality == 0:
+            continue  # explicitly excluded
+        if media_range == "*/*" or media_range == "application/*" or \
+                media_range in {value.lower() for value in allowed}:
+            acceptable = True
+    if not acceptable:
         raise LedgerError("not_acceptable",
                           "no acceptable response media type", 406)
 
