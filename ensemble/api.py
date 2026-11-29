@@ -200,10 +200,21 @@ def create_app(
         InMemoryKnowledgeStore() if isinstance(document_store, InMemoryDocumentStore)
         else SqliteKnowledgeStore(database_url)
     )
+    graph_database_url = database_url
+    if os.getenv("ENSEMBLE_SPLIT_GRAPH_DB", "").strip() == "1" and graph_database_url:
+        # Split-store deployment: the graph store owns a sibling database
+        # file, giving the graph lane an independent SQLite writer (it no
+        # longer competes with document ingest for the main write lock).
+        graph_database_url = graph_database_url.replace(
+            ".db", "-graph.db") if graph_database_url.endswith(".db") \
+            else graph_database_url + "-graph"
     active_graph_store = graph_store or (
         InMemoryGraphStore() if isinstance(document_store, InMemoryDocumentStore)
-        else SqliteGraphStore(database_url)
+        else SqliteGraphStore(graph_database_url)
     )
+    if graph_database_url != database_url and active_graph_store is not None \
+            and not isinstance(active_graph_store, InMemoryGraphStore):
+        active_graph_store.self_initialize = True
     active_memory_store = memory_store or (
         InMemoryMemoryStore() if isinstance(document_store, InMemoryDocumentStore)
         else SqliteMemoryStore(database_url)
@@ -3363,6 +3374,54 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=503, detail="session ingestion dependency unavailable") from exc
+
+    @app.post("/api/v1/ingest/documents-batch", tags=["ingestion"])
+    async def ingest_document_batch(payload: dict[str, Any], http_request: Request):
+        """Batched document ingestion for queue workers: one request per
+        claim instead of one per document. Journal revisions and
+        acknowledgements are each committed in a SINGLE transaction, and
+        per-document pipelines run concurrently so GPU embedding overlaps
+        serialized SQLite writes. Items follow the DocumentIn contract;
+        defer_entities applies to the whole batch. Per-item results are
+        returned in input order; an item-level failure never aborts the
+        batch (the caller completes/fails queue items individually)."""
+        items = payload.get("items")
+        if not isinstance(items, list) or not items or len(items) > 50:
+            raise HTTPException(status_code=400,
+                                detail="items must be a non-empty list of at most 50")
+        defer_entities = bool(payload.get("defer_entities", False))
+        documents_in = []
+        for index, item in enumerate(items):
+            try:
+                documents_in.append(DocumentIn.model_validate(item))
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"items[{index}] failed validation: {exc}") from exc
+
+        results: list[Any] = [None] * len(documents_in)
+
+        async def ingest_one(index: int, document: DocumentIn) -> None:
+            try:
+                result, _ = await ingest_indexed_document(
+                    document, defer_entities=defer_entities,
+                    request=http_request)
+                results[index] = {"ok": True, "result": result.model_dump(mode="json")}
+            except HTTPException as exc:
+                results[index] = {"ok": False, "status": exc.status_code,
+                                  "detail": str(exc.detail)[:200]}
+            except Exception as exc:
+                results[index] = {"ok": False, "status": 500,
+                                  "detail": type(exc).__name__}
+
+        # Concurrent per-document pipelines: embedding (GPU, thread) and
+        # writes (SQLite, serialized) interleave instead of alternating
+        # per document.
+        await asyncio.gather(*(ingest_one(i, d)
+                               for i, d in enumerate(documents_in)))
+        completed = sum(1 for r in results if r and r.get("ok"))
+        return {"ok": True, "batch_size": len(items), "completed": completed,
+                "results": results}
 
     @app.post("/api/v1/ingest/documents", response_model=DocumentOut, status_code=201, tags=["ingestion"])
     async def ingest_document(document: DocumentIn, http_request: Request,

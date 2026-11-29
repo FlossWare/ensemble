@@ -23,6 +23,13 @@ def create_async_engine(url, **kwargs) -> AsyncEngine:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA synchronous=NORMAL")
+        # Throughput pragmas (campaign tuning, 2026-11-29): rarer
+        # checkpoints, hot indexes in memory, memory-mapped reads.
+        # Per-connection cache is kept modest because engines are pooled
+        # (12 stores x pool) — 16MB each bounds worst-case at ~1GB.
+        cursor.execute("PRAGMA wal_autocheckpoint=10000")
+        cursor.execute("PRAGMA cache_size=-16384")
+        cursor.execute("PRAGMA mmap_size=536870912")
         cursor.close()
 
     return engine

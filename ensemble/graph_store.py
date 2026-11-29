@@ -60,8 +60,17 @@ class SqliteGraphStore:
     async def initialize(self) -> None:
         async with self.engine.connect() as connection:
             existing = await connection.run_sync(lambda conn: __import__("sqlalchemy").inspect(conn).get_table_names())
-        if not {"ensemble_graph_nodes", "ensemble_graph_edges"}.issubset(existing):
-            raise RuntimeError("graph schema is not initialized; run 'alembic upgrade head'")
+        if {"ensemble_graph_nodes", "ensemble_graph_edges"}.issubset(existing):
+            return
+        if getattr(self, "self_initialize", False):
+            # Split-store deployment mode: this store owns a dedicated
+            # database file (parallel writer — the graph lane no longer
+            # competes for the main DB's single write lock) and creates
+            # its own schema from its own metadata.
+            async with self.engine.begin() as connection:
+                await connection.run_sync(graph_metadata.create_all)
+            return
+        raise RuntimeError("graph schema is not initialized; run 'alembic upgrade head'")
 
     async def close(self) -> None:
         await self.engine.dispose()
