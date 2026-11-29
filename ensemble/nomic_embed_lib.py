@@ -7,6 +7,7 @@ REST contract and vector dimensions remain unchanged.
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,14 @@ class Embedder:
         performance_hint: str | None = None,
     ):
         self.backend = self._resolve_backend(backend)
+        # Thread-local OpenVINO InferRequests: compiled_model(inputs)
+        # reuses ONE request, so concurrent callers (asyncio.to_thread
+        # workers in the server) hit "RuntimeError: Infer Request is
+        # busy" and serialize on a single stream. Per-thread requests
+        # let the THROUGHPUT-hint streams actually run in parallel
+        # (measured 2026-11-29: shared request ~90 texts/s flat under
+        # any concurrency; own requests + live campaign ~150 texts/s).
+        self._infer_local = threading.local()
         expected_graph, self.graph_precision = BACKEND_GRAPHS[self.backend]
         self.model_file = variant or expected_graph
         if self.model_file != expected_graph:
@@ -185,7 +194,11 @@ class Embedder:
         if self.backend == "onnxruntime-cpu":
             hidden = self.session.run(None, feed)[0]
         else:
-            result = self.session(feed)
+            request = getattr(self._infer_local, "request", None)
+            if request is None:
+                request = self._infer_local.request = (
+                    self.session.create_infer_request())
+            result = request.infer(feed)
             hidden = result[self.output_port]
 
         hidden = np.asarray(hidden, dtype=np.float32)

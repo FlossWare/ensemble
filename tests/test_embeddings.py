@@ -170,3 +170,54 @@ def test_installed_nomic_model_emits_normalized_document_and_query_vectors():
     assert abs(float(__import__("numpy").linalg.norm(documents[0])) - 1.0) < 1e-4
     assert abs(float(__import__("numpy").linalg.norm(queries[0])) - 1.0) < 1e-4
     assert float(documents[0] @ queries[0]) < 0.9999
+
+
+def test_openvino_thread_local_infer_requests_allow_concurrency():
+    """Concurrent encode calls must not hit 'Infer Request is busy' and
+    must produce vectors identical to sequential encoding (2026-11-29:
+    the shared-request path serialized all workers on one stream)."""
+    import os
+    from pathlib import Path
+
+    import numpy as np
+    import pytest
+
+    model_dir = Path(os.environ.get(
+        "ENSEMBLE_EMBEDDING_MODEL_DIR",
+        Path.home() / ".FlossWare/models/embeddings/nomic-ai/"
+        "nomic-embed-text-v1.5/e9b6763023c676ca8431644204f50c2b100d9aab"))
+    if not (model_dir / "onnx" / "model_fp16.onnx").is_file():
+        pytest.skip("pinned Nomic FP16 graph is not installed")
+    try:
+        import openvino  # noqa: F401
+    except ImportError:
+        pytest.skip("openvino is not installed")
+
+    import threading
+
+    from ensemble.nomic_embed_lib import Embedder
+
+    embedder = Embedder(backend="openvino-gpu")
+    texts = ["rotate the signing key", "ingest the corpus", "search the index"]
+    expected = embedder.embed_documents(texts)
+
+    results = {}
+    errors = []
+
+    def encode(idx):
+        try:
+            for _ in range(3):
+                results[idx] = embedder.embed_documents(texts)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=encode, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors, f"concurrent encoding raised: {errors}"
+    for idx, vectors in results.items():
+        assert vectors.shape == expected.shape
+        np.testing.assert_allclose(vectors, expected, rtol=1e-4, atol=1e-4)
