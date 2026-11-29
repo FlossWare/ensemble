@@ -216,10 +216,18 @@ def create_app(
         else:
             _db = _db + "-graph"
         graph_database_url = str(_url.set(database=_db))
-    active_graph_store = graph_store or (
-        InMemoryGraphStore() if isinstance(document_store, InMemoryDocumentStore)
-        else SqliteGraphStore(graph_database_url)
-    )
+    if os.getenv("ENSEMBLE_GRAPH_BACKEND", "").strip() == "family":
+        # Family-backed graph store: ensemble consumes the
+        # graphdb-python-sqlite realization through the async adapter —
+        # review fixes land in the family, ensemble gets them free.
+        from .graph_family import FamilyGraphStore
+        active_graph_store = graph_store or FamilyGraphStore(
+            graph_database_url)
+    else:
+        active_graph_store = graph_store or (
+            InMemoryGraphStore() if isinstance(document_store, InMemoryDocumentStore)
+            else SqliteGraphStore(graph_database_url)
+        )
     if graph_database_url != database_url and active_graph_store is not None \
             and not isinstance(active_graph_store, InMemoryGraphStore):
         active_graph_store.self_initialize = True
