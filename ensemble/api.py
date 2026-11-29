@@ -265,10 +265,35 @@ def create_app(
         else SqliteReclamationStore(database_url)
     )
 
-    active_queue_store = queue_store or (
-        InMemoryQueueStore() if isinstance(document_store, InMemoryDocumentStore)
-        else SqliteQueueStore(database_url)
-    )
+    vector_backend = os.getenv("ENSEMBLE_VECTOR_BACKEND", "").strip()
+    if vector_backend.startswith("family"):
+        from .vector_family import FamilyVectorStore
+        backend = vector_backend.split("-", 1)[1] if "-" in vector_backend else "sqlite"
+        if backend not in ("sqlite", "lancedb"):
+            raise RuntimeError(
+                f"ENSEMBLE_VECTOR_BACKEND={vector_backend!r} is invalid; "
+                "use family-sqlite or family-lancedb")
+        active_vector_store = vector_store or FamilyVectorStore(
+            database_url, backend)
+        if vector_store is not None:
+            import logging
+            logging.getLogger("ensemble").info(
+                "injected vector store overrides ENSEMBLE_VECTOR_BACKEND")
+    else:
+        active_vector_store = vector_store or (
+            InMemoryVectorStore() if isinstance(document_store, InMemoryDocumentStore)
+            else SqliteVectorStore(database_url)
+        )
+
+    queue_backend = os.getenv("ENSEMBLE_QUEUE_BACKEND", "").strip()
+    if queue_backend == "family":
+        from .queue_family import FamilyQueueStore
+        active_queue_store = queue_store or FamilyQueueStore(database_url)
+    else:
+        active_queue_store = queue_store or (
+            InMemoryQueueStore() if isinstance(document_store, InMemoryDocumentStore)
+            else SqliteQueueStore(database_url)
+        )
 
     # The ledger is always durable (append-only history must survive);
     # test deployments get a database file beside whatever they use.
