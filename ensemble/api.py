@@ -205,9 +205,17 @@ def create_app(
         # Split-store deployment: the graph store owns a sibling database
         # file, giving the graph lane an independent SQLite writer (it no
         # longer competes with document ingest for the main write lock).
-        graph_database_url = graph_database_url.replace(
-            ".db", "-graph.db") if graph_database_url.endswith(".db") \
-            else graph_database_url + "-graph"
+        # Rewrite only the database component via make_url — str.replace
+        # would rewrite every ".db" in the URL including directories
+        # (review finding 2).
+        from sqlalchemy.engine import make_url as _make_url
+        _url = _make_url(graph_database_url)
+        _db = _url.database or ""
+        if _db.endswith(".db"):
+            _db = _db[:-3] + "-graph.db"
+        else:
+            _db = _db + "-graph"
+        graph_database_url = str(_url.set(database=_db))
     active_graph_store = graph_store or (
         InMemoryGraphStore() if isinstance(document_store, InMemoryDocumentStore)
         else SqliteGraphStore(graph_database_url)
@@ -3390,16 +3398,18 @@ def create_app(
             raise HTTPException(status_code=400,
                                 detail="items must be a non-empty list of at most 50")
         defer_entities = bool(payload.get("defer_entities", False))
-        documents_in = []
+        # Per-item validation results: a malformed item records a
+        # failure at its index and is skipped — it must never abort the
+        # whole claim (review finding 1; a poison item would otherwise
+        # block its 49 neighbors forever).
+        documents_in: list[Any] = [None] * len(items)
+        results: list[Any] = [None] * len(items)
         for index, item in enumerate(items):
             try:
-                documents_in.append(DocumentIn.model_validate(item))
+                documents_in[index] = DocumentIn.model_validate(item)
             except Exception as exc:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"items[{index}] failed validation: {exc}") from exc
-
-        results: list[Any] = [None] * len(documents_in)
+                results[index] = {"ok": False, "status": 400,
+                                  "detail": f"validation: {exc}"[:200]}
 
         async def ingest_one(index: int, document: DocumentIn) -> None:
             try:
@@ -3411,6 +3421,13 @@ def create_app(
                 results[index] = {"ok": False, "status": exc.status_code,
                                   "detail": str(exc.detail)[:200]}
             except Exception as exc:
+                # Unexpected failures are logged server-side, not just
+                # returned (review finding 3: recurring 500s were
+                # invisible to operators).
+                import logging
+                logging.getLogger("ensemble.ingest").exception(
+                    "batch item %s (%s) failed", index,
+                    document.source_id[:120])
                 results[index] = {"ok": False, "status": 500,
                                   "detail": type(exc).__name__}
 
@@ -3418,7 +3435,8 @@ def create_app(
         # writes (SQLite, serialized) interleave instead of alternating
         # per document.
         await asyncio.gather(*(ingest_one(i, d)
-                               for i, d in enumerate(documents_in)))
+                               for i, d in enumerate(documents_in)
+                               if d is not None))
         completed = sum(1 for r in results if r and r.get("ok"))
         return {"ok": True, "batch_size": len(items), "completed": completed,
                 "results": results}
