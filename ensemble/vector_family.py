@@ -31,7 +31,13 @@ class FamilyVectorStore:
                 "use family-sqlite or family-lancedb")
         self._backend = backend
         self._store = None
-        self._path = url.database
+        if backend == "lancedb":
+            # LanceDB takes a DIRECTORY, not a file: derive a sibling dir
+            import pathlib
+            db_file = pathlib.Path(url.database)
+            self._path = str(db_file.parent / (db_file.stem + "-lancedb"))
+        else:
+            self._path = url.database
         self._lock = asyncio.Lock()
         # Track models per collection from upsert calls (the family store
         # rejects model mismatches; we remember what we were told)
