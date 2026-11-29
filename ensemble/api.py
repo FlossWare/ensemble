@@ -447,15 +447,11 @@ def create_app(
         })
         revision_id = hashlib.sha256(document.content.encode("utf-8")).hexdigest()
         profiles = {"chunking": document.chunk_profile, "media_type": document.media_type}
-        decision = await internal.request(
-            "POST", "/api/v1/index/revisions", request=request,
-            json={
-                "source_id": document.source_id,
-                "revision_sequence": document.revision,
-                "revision_id": revision_id,
-                "profiles": profiles,
-            },
-        )
+        # Direct store call (REST-surface/direct-internals rule): the
+        # internal REST self-call cost a full HTTP round trip per hop
+        # and required the raw-write guard's internal-marker exemption.
+        decision = {"ok": True, **await active_index_store.record_revision(
+            document.source_id, document.revision, revision_id, profiles)}
         if decision["decision"] not in {"accepted", "duplicate"}:
             if decision["decision"] in {"superseded", "tombstoned"}:
                 await active_index_store.acknowledge_generation_change(
@@ -464,15 +460,8 @@ def create_app(
                 status_code=409,
                 detail="source revision rejected: " + decision["decision"],
             )
-        result = await internal.request(
-            "POST", "/api/v1/documents/records", request=request,
-            json={
-                "document": document.model_dump(mode="json"),
-                "embed": embed,
-                "vector_collection": vector_collection,
-            },
-        )
-        result = DocumentOut.model_validate(result)
+        result = DocumentOut.model_validate(await documents.ingest(
+            document, embed=embed, vector_collection=vector_collection))
         if defer_entities:
             # The graph lane of the corpus campaign: entity linking is
             # deferred and drained in batches through /api/v1/graph/link-batch
