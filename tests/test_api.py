@@ -562,7 +562,24 @@ def test_knowledge_publication_enters_hybrid_search_and_graph(tmp_path):
 
 
 def test_search_retrieve_rest_contract_owns_lexical_vector_retrieval(tmp_path):
-    with _client(tmp_path) as client:
+    class _UnavailableReranker:
+        available = False
+
+        def status(self):
+            return {"provider": "test-unavailable"}
+
+        async def score(self, query, documents):
+            raise RuntimeError("unavailable")
+
+    app = create_app(database_url=f"sqlite+aiosqlite:///{tmp_path / 'search-retrieve.db'}",
+                     reranker=_UnavailableReranker())
+    from alembic import command
+    from alembic.config import Config
+    config = Config("alembic.ini")
+    config.set_main_option("sqlalchemy.url",
+                           f"sqlite+aiosqlite:///{tmp_path / 'search-retrieve.db'}")
+    command.upgrade(config, "head")
+    with TestClient(app) as client:
         ingested = client.post("/api/v1/ingest/documents", json={
             "source_id": "search-retrieve-source",
             "revision": 1,

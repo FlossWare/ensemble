@@ -587,6 +587,41 @@ class SqliteIndexStore:
             ))
         return result.rowcount == 1
 
+    async def unseal_generation_checkpoints(self, generation_id: str) -> bool:
+        """Unseal a building generation's reconciliation checkpoints.
+
+        The fence error path must be idempotent: a failed fence attempt
+        that sealed some checkpoints must leave the generation able to
+        retry fencing without a process restart (review finding 4,
+        2026-11-28). Same semantics as startup recovery, scoped to one
+        generation. Returns True if any checkpoint was unsealed."""
+        async with self.engine.begin() as connection:
+            generation = (await connection.execute(select(generations).where(
+                generations.c.generation_id == generation_id
+            ))).mappings().first()
+            if generation is None or generation["state"] != "building":
+                return False
+            checkpoints = dict(generation["checkpoints"] or {})
+            changed = False
+            for capability in (
+                "index_reconciliation", "documents_reconciliation",
+                "vectors_reconciliation", "memory_reconciliation",
+                "knowledge_reconciliation",
+            ):
+                checkpoint = checkpoints.get(capability)
+                if checkpoint is not None and checkpoint.get("sealed"):
+                    checkpoint = dict(checkpoint)
+                    checkpoint["sealed"] = False
+                    checkpoints[capability] = checkpoint
+                    changed = True
+            if changed:
+                await connection.execute(generations.update().where(
+                    generations.c.generation_id == generation_id,
+                    generations.c.state == "building",
+                ).values(checkpoints=checkpoints,
+                         updated_at=datetime.now(timezone.utc)))
+            return changed
+
     async def record_revision(self, source_id: str, sequence: int, revision_id: str, profiles: dict[str, Any]) -> dict[str, Any]:
         async with self.engine.begin() as connection:
             fence = (await connection.execute(select(generation_write_fence).where(generation_write_fence.c.singleton_id == 1))).mappings().first()
