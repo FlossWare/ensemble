@@ -393,6 +393,7 @@ def test_generation_api_direct_tombstone_cannot_resurrect_at_cutover(tmp_path):
         for capability in ("index", "documents", "vectors", "knowledge", "memory"):
             client.post(f"/api/v1/index/generations/{generation_id}/copy/{capability}",
                         json={"page_size": 10})
+        for capability in ("index", "documents", "vectors", "knowledge", "memory"):
             client.post(f"/api/v1/index/generations/{generation_id}/reconcile/{capability}",
                         json={"page_size": 10})
 
@@ -408,3 +409,119 @@ def test_generation_api_direct_tombstone_cannot_resurrect_at_cutover(tmp_path):
         assert searched.status_code == 200
         source_ids = [r.get("source_id") for r in searched.json().get("results", [])]
         assert "resurrection-source" not in source_ids, source_ids
+
+
+
+
+def test_generation_api_fence_error_path_is_retryable(tmp_path, monkeypatch):
+    """Review finding 4: an exception between fence acquisition and
+    activation must not permanently wedge fencing — a retry after the
+    error must succeed without a process restart."""
+    from ensemble.index_store import SqliteIndexStore
+
+    with _client(tmp_path) as client:
+        created = client.post("/api/v1/index/generations", json={})
+        assert created.status_code == 200
+        generation_id = created.json()["generation"]["generation_id"]
+        for capability in ("index", "documents", "vectors", "knowledge", "memory"):
+            client.post(f"/api/v1/index/generations/{generation_id}/copy/{capability}",
+                        json={"page_size": 10})
+        for capability in ("index", "documents", "vectors", "knowledge", "memory"):
+            client.post(f"/api/v1/index/generations/{generation_id}/reconcile/{capability}",
+                        json={"page_size": 10})
+
+        # Inject a failure INSIDE the real fence flow: the second sealed
+        # checkpoint write raises after the first already sealed — exactly
+        # the mid-sealing crash window from the review.
+        original = SqliteIndexStore.record_generation_checkpoint
+        sealed_calls = {"n": 0}
+
+        async def flaky(self, generation_id, capability, checkpoint, sealed=False):
+            if sealed:
+                sealed_calls["n"] += 1
+                if sealed_calls["n"] == 2:
+                    raise RuntimeError("injected mid-sealing failure")
+            return await original(self, generation_id, capability, checkpoint,
+                                  sealed=sealed)
+
+        monkeypatch.setattr(SqliteIndexStore, "record_generation_checkpoint", flaky)
+        first = client.post(f"/api/v1/index/generations/{generation_id}/fence")
+        assert first.status_code == 409  # injected failure surfaces as conflict
+        assert sealed_calls["n"] == 2
+        monkeypatch.undo()
+
+        # Without the fix this retry dies on "checkpoint is already
+        # sealed"; with the unsealing error path it succeeds.
+        retried = client.post(f"/api/v1/index/generations/{generation_id}/fence")
+        assert retried.status_code == 200, retried.text
+        status = client.get("/api/v1/index/generations")
+        assert status.json()["build"]["activation_ready"] is True
+
+
+def test_generation_api_superseded_revision_does_not_wedge_fence(tmp_path):
+    """Review finding 5: a revision journaled but never acknowledged
+    (crash window), then superseded by a tombstone, must not leave a
+    permanently unacknowledgeable row that blocks fencing."""
+    with _client(tmp_path) as client:
+        # Revision 1 journaled; its knowledge flow stores the record but
+        # the acknowledgement is lost (crash window simulated by going
+        # through the raw index route first).
+        journaled = client.post("/api/v1/index/revisions", json={
+            "source_id": "crash-window-source", "revision_sequence": 1,
+            "revision_id": "rev-1", "profiles": {"chunking": "window-v1@1"},
+        })
+        assert journaled.json()["decision"] == "accepted"
+        stored = client.post("/api/v1/knowledge/records", json={
+            "source_id": "crash-window-source", "revision_sequence": 1,
+            "revision_id": "rev-1", "title": "Original", "content": "content",
+            "provenance": {"origin": "test", "locator": "test://1"},
+            "profiles": {"chunking": "window-v1@1"},
+        })
+        assert stored.json()["decision"] in {"accepted", "duplicate"}
+
+        # A tombstone at seq 2 supersedes everything (and acknowledges
+        # its own journal row via the fixed tombstone flow).
+        tombstone = client.post("/api/v1/index/tombstones", json={
+            "source_id": "crash-window-source", "revision_sequence": 2,
+        })
+        assert tombstone.json()["decision"] == "tombstoned"
+
+        # The delayed retry of the original knowledge flow now gets
+        # 'superseded' — with the fix it acknowledges the seq-1 row.
+        stale_retry = client.post("/api/v1/knowledge/records", json={
+            "source_id": "crash-window-source", "revision_sequence": 1,
+            "revision_id": "rev-1", "title": "Original", "content": "content",
+            "provenance": {"origin": "test", "locator": "test://1"},
+            "profiles": {"chunking": "window-v1@1"},
+        })
+        assert stale_retry.json()["decision"] in {"superseded", "tombstoned"}
+
+        # A full rebuild must still be able to fence — the crash-window
+        # row did not permanently block it.
+        created = client.post("/api/v1/index/generations", json={})
+        generation_id = created.json()["generation"]["generation_id"]
+        for capability in ("index", "documents", "vectors", "knowledge", "memory"):
+            client.post(f"/api/v1/index/generations/{generation_id}/copy/{capability}",
+                        json={"page_size": 10})
+        for capability in ("index", "documents", "vectors", "knowledge", "memory"):
+            client.post(f"/api/v1/index/generations/{generation_id}/reconcile/{capability}",
+                        json={"page_size": 10})
+        fenced = client.post(f"/api/v1/index/generations/{generation_id}/fence")
+        assert fenced.status_code == 200, fenced.text
+
+        # The operator escape hatch responds correctly; nothing is stale
+        # here (the flows acknowledged everything), so zero is the right
+        # answer — the route is exercised, not load-bearing in this run.
+        remediation = client.post("/api/v1/index/changes/acknowledge", json={
+            "source_id": "crash-window-source", "high_sequence": 2,
+            "tombstoned": True,
+        })
+        assert remediation.status_code == 200
+        assert remediation.json()["ok"] is True
+        assert remediation.json()["acknowledged"] == 0
+
+
+
+if __name__ == "__main__":
+
+    unittest.main()

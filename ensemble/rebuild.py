@@ -517,6 +517,12 @@ class IndexGenerationBuilder:
                 )
         except Exception:
             await self.index_store.release_generation_write_fence(generation_id)
+            # Unseal whatever this attempt sealed so a retry is possible
+            # without a process restart (review finding 4, 2026-11-28).
+            try:
+                await self.index_store.unseal_generation_checkpoints(generation_id)
+            except Exception:
+                pass  # restart recovery remains the backstop
             raise
         return fence
 

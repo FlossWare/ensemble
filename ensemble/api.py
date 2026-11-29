@@ -456,6 +456,9 @@ def create_app(
             },
         )
         if decision["decision"] not in {"accepted", "duplicate"}:
+            if decision["decision"] in {"superseded", "tombstoned"}:
+                await active_index_store.acknowledge_generation_change(
+                    document.source_id, document.revision, False)
             raise HTTPException(
                 status_code=409,
                 detail="source revision rejected: " + decision["decision"],
@@ -891,6 +894,14 @@ def create_app(
             raise HTTPException(status_code=400, detail="profiles must be a non-empty object")
         decision = await active_index_store.record_revision(source_id, sequence, revision_id, profiles)
         if decision["decision"] not in {"accepted", "duplicate"}:
+            if decision["decision"] in {"superseded", "tombstoned"}:
+                # A newer revision or tombstone already won for this source;
+                # the journaled row for this sequence must still be
+                # acknowledged, or a crash-window row could never be
+                # cleared and would permanently block fencing (review
+                # finding 5, 2026-11-28).
+                await active_index_store.acknowledge_generation_change(
+                    source_id, sequence, False)
             return {"ok": True, "decision": decision["decision"], "source_id": source_id, "stored": False}
         chunk_profile = profiles.get("chunking", "window-v1")
         if isinstance(chunk_profile, str) and "@" in chunk_profile:
@@ -1260,6 +1271,24 @@ def create_app(
         else:
             cleanup = {"status": "not_required", "retryable": False, "completed": [], "failed": []}
         return {"ok": True, **result, "cleanup": cleanup}
+
+    @app.post("/api/v1/index/changes/acknowledge", tags=["index"])
+    async def index_change_acknowledge(payload: dict[str, Any]):
+        """Operator remediation (review finding 5): acknowledge a specific
+        unacknowledgeable generation-change journal row — the escape
+        hatch for crash-window rows that no code path can clear."""
+        source_id = payload.get("source_id")
+        sequence = payload.get("high_sequence")
+        tombstoned = payload.get("tombstoned", False)
+        if not isinstance(source_id, str) or not source_id or len(source_id) > 512:
+            raise HTTPException(status_code=400, detail="source_id must be a non-empty string of at most 512 characters")
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
+            raise HTTPException(status_code=400, detail="high_sequence must be a positive integer")
+        if not isinstance(tombstoned, bool):
+            raise HTTPException(status_code=400, detail="tombstoned must be a boolean")
+        acknowledged = await active_index_store.acknowledge_generation_change(
+            source_id, sequence, tombstoned)
+        return {"ok": True, "acknowledged": acknowledged}
 
     @app.get("/api/v1/index/sources/{source_id}", tags=["index"])
     async def index_source(source_id: str):
