@@ -26,10 +26,12 @@ def _write_partition_database(path: Path, partition_id: str, value: str) -> None
 def _run_as_root(command: list[str], env: dict[str, str]) -> None:
     if os.geteuid() == 0:
         invocation = ["env", *(f"{key}={value}" for key, value in env.items()), *command]
-    elif shutil.which("sudo"):
+    elif shutil.which("sudo") and subprocess.run(
+            ["sudo", "-n", "true"], capture_output=True).returncode == 0:
         invocation = ["sudo", "env", *(f"{key}={value}" for key, value in env.items()), *command]
     else:
-        pytest.skip("backup/restore integration test requires root or passwordless sudo")
+        pytest.skip("backup/restore integration test requires root or "
+                    "passwordless sudo (interactive sudo cannot run in tests)")
     completed = subprocess.run(invocation, check=False, capture_output=True, text=True)
     if completed.returncode:
         pytest.fail(
@@ -108,10 +110,12 @@ def test_restore_rejects_symlink_traversal_before_extraction(tmp_path):
     command = ["bash", str(repository / "scripts/restore-persistence.sh"), str(archive), str(root)]
     if os.geteuid() == 0:
         invocation = ["env", *(f"{key}={value}" for key, value in env.items()), *command]
-    elif shutil.which("sudo"):
+    elif shutil.which("sudo") and subprocess.run(
+            ["sudo", "-n", "true"], capture_output=True).returncode == 0:
         invocation = ["sudo", "env", *(f"{key}={value}" for key, value in env.items()), *command]
     else:
-        pytest.skip("restore security test requires root or passwordless sudo")
+        pytest.skip("restore security test requires root or passwordless "
+                    "sudo (interactive sudo cannot run in tests)")
     completed = subprocess.run(invocation, check=False, capture_output=True, text=True)
 
     assert completed.returncode != 0
