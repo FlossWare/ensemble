@@ -436,6 +436,7 @@ def create_app(
     async def ingest_indexed_document(
         document: DocumentIn, *, embed: bool = True, vector_collection: str | None = None,
         origin: str = "document", locator: str | None = None,
+        defer_entities: bool = False,
         request: Request | None = None,
     ):
         internal = InternalRestClient(app, {
@@ -472,14 +473,21 @@ def create_app(
             },
         )
         result = DocumentOut.model_validate(result)
-        try:
-            linked = await index_document_entities(
-                document.source_id, document.revision, document.content,
-                origin=origin, locator=locator or document.source_id, request=request,
-            )
-            result.metadata = {**result.metadata, "graph_entities_indexed": linked}
-        except Exception:
-            result.metadata = {**result.metadata, "graph_entities_indexed": 0, "graph_degraded": True}
+        if defer_entities:
+            # The graph lane of the corpus campaign: entity linking is
+            # deferred and drained in batches through /api/v1/graph/link-batch
+            # (~250ms/entity inline was the ingestion bottleneck).
+            result.metadata = {**result.metadata, "graph_entities_indexed": 0,
+                               "graph_deferred": True}
+        else:
+            try:
+                linked = await index_document_entities(
+                    document.source_id, document.revision, document.content,
+                    origin=origin, locator=locator or document.source_id, request=request,
+                )
+                result.metadata = {**result.metadata, "graph_entities_indexed": linked}
+            except Exception:
+                result.metadata = {**result.metadata, "graph_entities_indexed": 0, "graph_degraded": True}
         await active_index_store.acknowledge_generation_change(
             document.source_id, document.revision, False,
         )
@@ -1669,6 +1677,87 @@ def create_app(
                 status = "created"
             resolved.append({"status": status, "entity": node, "candidate_id": candidate.get("candidate_id")})
         return {"ok": True, "results": resolved, "count": len(resolved)}
+
+    @app.post("/api/v1/graph/link-batch", tags=["graph"])
+    async def graph_link_batch(payload: dict[str, Any]):
+        """Batched entity extraction and graph linking for deferred
+        ingestion (the corpus campaign's graph lane). Direct store calls
+        with a per-batch entity resolution cache — the inline path cost
+        ~250ms per entity through per-entity internal REST round trips;
+        this drains in bulk. Idempotent: node and edge ids are
+        content-derived, so re-running a batch is safe."""
+        from .extraction import extract as extract_entities
+        items = payload.get("items")
+        if not isinstance(items, list) or not items or len(items) > 200:
+            raise HTTPException(status_code=400,
+                                detail="items must be a non-empty list of at most 200")
+        linked = 0
+        ambiguous = 0
+        entity_cache: dict[tuple[str, str], Any] = {}
+        for item in items:
+            source_id = item.get("source_id")
+            revision = item.get("revision")
+            content = item.get("content")
+            if (not isinstance(source_id, str) or not source_id
+                    or isinstance(revision, bool) or not isinstance(revision, int)
+                    or revision < 1 or not isinstance(content, str)):
+                raise HTTPException(status_code=400,
+                                    detail="each item requires source_id, a positive "
+                                           "integer revision, and content")
+            identity = hashlib.sha256(
+                f"{source_id}:{revision}".encode("utf-8")).hexdigest()
+            source_node = await active_graph_store.add_node(
+                "source",
+                {"source_id": source_id, "revision": revision,
+                 "origin": item.get("origin") or "document",
+                 "locator": item.get("locator") or source_id},
+                node_id="source_" + identity)
+            try:
+                extracted = extract_entities(content[:1_000_000], source="ingestion")
+            except (OverflowError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            for candidate in extracted[:500]:
+                if not candidate.get("exact"):
+                    continue
+                kind, normalized = candidate["type"], candidate["normalized"]
+                key = (kind, normalized)
+                if key not in entity_cache:
+                    matches = await active_graph_store.query_nodes(
+                        "entity", {"entity_type": kind, "normalized": normalized})
+                    if len(matches) == 1:
+                        entity_cache[key] = matches[0]
+                    elif not matches:
+                        entity_identity = hashlib.sha256(
+                            f"{kind}:{normalized}".encode("utf-8")).hexdigest()
+                        try:
+                            entity_cache[key] = await active_graph_store.add_node(
+                                "entity",
+                                {"entity_type": kind, "normalized": normalized,
+                                 "canonical_name": normalized},
+                                node_id="entity_" + entity_identity)
+                        except ValueError as exc:
+                            raise HTTPException(
+                                status_code=409,
+                                detail="canonical entity identity conflicts with "
+                                       "existing graph data") from exc
+                    else:
+                        entity_cache[key] = None  # ambiguous: skip and count
+                entity_node = entity_cache[key]
+                if entity_node is None:
+                    ambiguous += 1
+                    continue
+                edge_identity = hashlib.sha256(
+                    f"{source_id}:{revision}:{entity_node['id']}:"
+                    f"{candidate['start']}:{candidate['end']}".encode("utf-8")
+                ).hexdigest()
+                await active_graph_store.add_edge(
+                    source_node["id"], entity_node["id"], "mentions",
+                    {"source_id": source_id, "revision": revision,
+                     "start": candidate["start"], "end": candidate["end"]},
+                    edge_id="mention_" + edge_identity)
+                linked += 1
+        return {"ok": True, "sources": len(items), "linked": linked,
+                "ambiguous": ambiguous}
 
     @app.post("/api/v1/entities/link", tags=["entities"])
     async def link_entities(payload: dict[str, Any]):
@@ -3258,9 +3347,11 @@ def create_app(
             raise HTTPException(status_code=503, detail="session ingestion dependency unavailable") from exc
 
     @app.post("/api/v1/ingest/documents", response_model=DocumentOut, status_code=201, tags=["ingestion"])
-    async def ingest_document(document: DocumentIn, http_request: Request):
+    async def ingest_document(document: DocumentIn, http_request: Request,
+                              defer_entities: bool = False):
         try:
-            result, _ = await ingest_indexed_document(document, request=http_request)
+            result, _ = await ingest_indexed_document(
+                document, defer_entities=defer_entities, request=http_request)
             return result
         except HTTPException:
             raise

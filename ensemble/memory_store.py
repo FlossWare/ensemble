@@ -14,7 +14,8 @@ from sqlalchemy import (
     String, Table, Text, UniqueConstraint, delete, func, insert, select, update,
 )
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine
+from .dbengine import create_async_engine
 from sqlalchemy.engine import make_url
 
 from .partitioning import PartitionedAsyncEngine

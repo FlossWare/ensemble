@@ -17,7 +17,8 @@ from uuid import uuid4
 
 from sqlalchemy import Column, DateTime, Index, Integer, JSON, MetaData, String, Table, Text, and_, func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine
+from .dbengine import create_async_engine
 from sqlalchemy.engine import make_url
 
 from .partitioning import PartitionedAsyncEngine

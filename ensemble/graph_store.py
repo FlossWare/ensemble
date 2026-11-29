@@ -7,7 +7,8 @@ from typing import Any, Protocol
 
 from sqlalchemy import Column, ForeignKey, JSON, MetaData, String, Table, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine
+from .dbengine import create_async_engine
 from sqlalchemy.engine import make_url
 
 from .partitioning import PartitionedAsyncEngine
@@ -118,10 +119,18 @@ class SqliteGraphStore:
             query = select(nodes)
             if node_type is not None:
                 query = query.where(nodes.c.node_type == node_type)
+            # Property filters go into SQL (json_extract). The previous
+            # implementation materialized EVERY node and filtered in
+            # Python on the event loop, making ingestion quadratic: each
+            # ingested document's entity linking scanned the whole node
+            # table per entity (found via py-spy during the 2026-11-29
+            # campaign, ~33 items/min at 650 docs).
+            for key, value in properties.items():
+                query = query.where(nodes.c.properties[key].as_string() == str(value))
             rows = (await connection.execute(query.order_by(nodes.c.id))).mappings().all()
         return [
             {"id": row["id"], "type": row["node_type"], "properties": row["properties"]}
-            for row in rows if all(row["properties"].get(key) == value for key, value in properties.items())
+            for row in rows
         ]
 
     async def query_edges(self, from_type: str | None = None, to_type: str | None = None, relationship: str | None = None) -> list[dict[str, Any]]:

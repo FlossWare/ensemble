@@ -5,7 +5,8 @@ from datetime import datetime, timezone
 from typing import Any, Protocol
 
 from sqlalchemy import Boolean, Column, DateTime, Integer, JSON, MetaData, String, Table, select, update
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine
+from .dbengine import create_async_engine
 from sqlalchemy.engine import make_url
 
 from .partitioning import PartitionedAsyncEngine

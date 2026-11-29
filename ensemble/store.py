@@ -11,7 +11,8 @@ from sqlalchemy import (
     Boolean, Column, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, MetaData,
     String, Table, Text, UniqueConstraint, delete, func, insert, inspect, select, text, update,
 )
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine
+from .dbengine import create_async_engine
 from sqlalchemy.engine import make_url
 
 from .partitioning import PartitionedAsyncEngine
