@@ -220,6 +220,13 @@ def create_app(
         # Family-backed graph store: ensemble consumes the
         # graphdb-python-sqlite realization through the async adapter —
         # review fixes land in the family, ensemble gets them free.
+        # Requires split mode: the family store owns its own database
+        # file and does not participate in generation tables.
+        if os.getenv("ENSEMBLE_SPLIT_GRAPH_DB", "").strip() != "1":
+            raise RuntimeError(
+                "ENSEMBLE_GRAPH_BACKEND=family requires "
+                "ENSEMBLE_SPLIT_GRAPH_DB=1 (the family store does not "
+                "participate in ensemble's generation tables)")
         from .graph_family import FamilyGraphStore
         active_graph_store = graph_store or FamilyGraphStore(
             graph_database_url)

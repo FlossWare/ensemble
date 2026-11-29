@@ -1,9 +1,13 @@
 """Family graph store adapter — ensemble consuming graphdb-python-sqlite.
 
 Bridges ensemble's async GraphStore protocol to the sync family
-realization via asyncio.to_thread, with an asyncio.Lock serializing
-access (the family store's sqlite connection is created with
-check_same_thread=False but its internal lock is not async-aware).
+realization via asyncio.to_thread. The asyncio.Lock serializes callers
+to avoid tying up executor threads and make cancellation windows
+explicit — the family store's internal threading.Lock already provides
+thread safety. Cancellation: a cancelled call releases the asyncio lock
+while its worker thread finishes, so whether a cancelled write
+committed is unknown; there is no corruption (the thread lock
+serializes), and the pipeline is idempotent.
 """
 from __future__ import annotations
 
@@ -16,7 +20,11 @@ class FamilyGraphStore:
 
     def __init__(self, database_url: str):
         from sqlalchemy.engine import make_url
-        url = make_url(database_url)
+        try:
+            url = make_url(database_url)
+        except Exception as exc:
+            raise ValueError(
+                f"invalid database URL: {exc}") from exc
         if url.get_backend_name() != "sqlite":
             raise ValueError(
                 "FamilyGraphStore supports SQLite URLs only; got "
