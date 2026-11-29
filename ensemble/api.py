@@ -3431,10 +3431,18 @@ def create_app(
                 results[index] = {"ok": False, "status": 500,
                                   "detail": type(exc).__name__}
 
-        # Concurrent per-document pipelines: embedding (GPU, thread) and
-        # writes (SQLite, serialized) interleave instead of alternating
-        # per document.
-        await asyncio.gather(*(ingest_one(i, d)
+        # Concurrent per-document pipelines with a BOUNDED semaphore:
+        # unbounded gather (50 x 6 workers = 300 concurrent pipelines)
+        # exceeded claim timeouts and saturated SQLite's write lock
+        # (2,045 terminal failures, 2026-11-29). 8 concurrent pipelines
+        # keeps GPU embedding overlapping writes without thrashing.
+        _semaphore = asyncio.Semaphore(8)
+
+        async def bounded_ingest(index: int, document: DocumentIn) -> None:
+            async with _semaphore:
+                await ingest_one(index, document)
+
+        await asyncio.gather(*(bounded_ingest(i, d)
                                for i, d in enumerate(documents_in)
                                if d is not None))
         completed = sum(1 for r in results if r and r.get("ok"))
