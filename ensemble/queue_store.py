@@ -10,6 +10,7 @@ host); that failure mode is structurally impossible here.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
@@ -76,6 +77,54 @@ class QueueStore(Protocol):
 
 
 class SqliteQueueStore:
+    @staticmethod
+    def _resolve_sqlite_path(engine: Any) -> str | None:
+        """Fast-path eligibility: only a plain on-disk SQLite file.
+
+        In-memory forms (None, '', ':memory:', file: URIs) and URLs with
+        query parameters fall back to the SQLAlchemy path — a stdlib
+        connection would open a private empty database (review finding 1)
+        or mis-handle the URI.
+        """
+        url_obj = getattr(engine, "url", None)
+        if url_obj is None:
+            return None
+        url = make_url(url_obj)
+        if url.query:
+            return None
+        database = url.database
+        if not database or database == ":memory:" or database.startswith("file:"):
+            return None
+        return database
+
+    def _enqueue_sync(self, rows: list[dict[str, Any]]) -> None:
+        import json as _json
+        import sqlite3 as _sqlite3
+        # Formats must match what SQLAlchemy's SQLite dialect writes:
+        # JSON payloads as json.dumps, datetimes as
+        # "YYYY-MM-DD HH:MM:SS.ffffff" UTC wall time (claim() compares
+        # claim_expires_at strings against the same format).
+        # Errors surface as sqlite3.* instead of sqlalchemy.exc.* —
+        # both are internal errors to callers (HTTP 500 either way).
+        con = _sqlite3.connect(self._sqlite_path)
+        try:
+            # WAL is already enabled by the shared engine factory; the
+            # pragma is idempotent and makes this connection's safety
+            # explicit rather than inherited (review finding 4).
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA synchronous=NORMAL")
+            con.executemany(
+                "INSERT INTO ensemble_queue_items "
+                "(lane, priority, state, payload, attempts, max_attempts, "
+                "created_at) VALUES (?, ?, 'pending', ?, 0, ?, ?)",
+                [(row["lane"], row["priority"], _json.dumps(row["payload"]),
+                  row["max_attempts"],
+                  row["created_at"].strftime("%Y-%m-%d %H:%M:%S.%f"))
+                 for row in rows])
+            con.commit()
+        finally:
+            con.close()
+
     def __init__(self, database_url: str | None = None):
         explicit = database_url or os.getenv("ENSEMBLE_DATABASE_URL")
         if explicit:
@@ -86,6 +135,12 @@ class SqliteQueueStore:
         else:
             self._engine = PartitionedAsyncEngine()
         self._owns_engine = True
+        # File path for the stdlib fast path in enqueue(): SQLAlchemy's
+        # async bridge runs bind-param compilation and payload JSON
+        # encoding on the CALLING thread (the server's event loop), so a
+        # 1000-item campaign enqueue blocked every concurrent ingest
+        # request (2026-11-29 rate drop 450 -> 175 docs/min).
+        self._sqlite_path = self._resolve_sqlite_path(self._engine)
 
     def attach_engine(self, engine: AsyncEngine) -> None:
         if self._owns_engine:
@@ -96,6 +151,10 @@ class SqliteQueueStore:
                 pass  # no loop: caller disposes; leak noted in review
         self._engine = engine
         self._owns_engine = False
+        # Recompute: the fast path must follow the CURRENT engine — a
+        # stale file path would write items no consumer can see (review
+        # finding 2).
+        self._sqlite_path = self._resolve_sqlite_path(engine)
 
     async def initialize(self) -> None:
         async with self._engine.begin() as conn:
@@ -116,9 +175,17 @@ class SqliteQueueStore:
              "created_at": now}
             for item in items
         ]
-        async with self._engine.begin() as conn:
-            await conn.execute(
-                sqlite_insert(queue_items).values(rows))
+        if self._sqlite_path:
+            # Fast path: stdlib sqlite3 inside a worker thread — the
+            # compile/encode work never touches the event loop, and
+            # concurrent ingest requests are not blocked behind bulk
+            # enqueues (see _enqueue_sync). WAL lets this connection
+            # write alongside the aiosqlite engine safely.
+            await asyncio.to_thread(self._enqueue_sync, rows)
+        else:
+            async with self._engine.begin() as conn:
+                await conn.execute(
+                    sqlite_insert(queue_items).values(rows))
         return len(rows)
 
     async def claim(self, *, lane: str, limit: int = 50,
