@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""ensemble — unified CLI for all ensemble operational tools.
+
+Subcommands route to the individual tools with shared defaults.
+Every tool is also usable standalone with its own args.
+
+Usage: ensemble <command> [args...]
+
+Commands:
+  producer    Enqueue corpus files into the ingest queue
+  worker      Run an ingest worker (content|vector|graph lane)
+  pdf         Extract PDF text and enqueue
+  gateway     Run the search API gateway
+  redrive     Re-drive terminally-failed queue items
+  stats       Push metrics to VictoriaMetrics
+  recover     Recover a wedged embed service + vector workers
+  backup      Dump redis+postgres from an ensemble VM
+  status      Show current pipeline status
+"""
+import argparse
+import os
+import subprocess
+import sys
+
+TOOLS = os.path.dirname(os.path.abspath(__file__))
+
+# shared defaults (overridable via env or CLI args)
+DEFAULTS = {
+    "queue": os.environ.get("ENSEMBLE_QUEUE_URL",
+                            "redis://192.168.1.211:6379/0"),
+    "vm": os.environ.get("ENSEMBLE_VM_HOST", "192.168.1.211"),
+    "embed": os.environ.get("ENSEMBLE_EMBED_URL",
+                            "http://127.0.0.1:8770"),
+    "ledger": os.environ.get("ENSEMBLE_PRODUCER_LEDGER",
+                             os.path.expanduser(
+                                 "~/.FlossWare/ledger/ensemble-rebuild")),
+    "corpus": os.path.expanduser("~/.FlossWare/corpus"),
+}
+
+
+def run(tool, extra_args):
+    path = os.path.join(TOOLS, tool)
+    if tool.endswith(".sh"):
+        cmd = ["bash", path] + extra_args
+    else:
+        cmd = ["python3", path] + extra_args
+    os.execvp(cmd[0], cmd)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="ensemble", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("producer", help="enqueue corpus files")
+    sub.add_parser("worker", help="run an ingest worker")
+    sub.add_parser("pdf", help="extract PDFs and enqueue")
+    sub.add_parser("gateway", help="run the search gateway")
+    sub.add_parser("redrive", help="re-drive failed items")
+    sub.add_parser("stats", help="push metrics to VM")
+    sub.add_parser("recover", help="recover embed + vector workers")
+    sub.add_parser("backup", help="dump VM data")
+
+    status = sub.add_parser("status", help="show pipeline status")
+    status.add_argument("--queue", default=DEFAULTS["queue"])
+
+    args, extra = parser.parse_known_args()
+
+    if args.command == "producer":
+        run("ensemble-producer.py",
+            ["enqueue"] + (extra or [DEFAULTS["corpus"] + "/public," +
+                           DEFAULTS["corpus"] + "/private"]))
+    elif args.command == "worker":
+        if not extra:
+            parser.error("worker requires a lane: content|vector|graph")
+        run("ensemble-worker.py", extra)
+    elif args.command == "pdf":
+        run("ensemble-pdf-producer.py", extra)
+    elif args.command == "gateway":
+        run("ensemble-gateway.py", extra)
+    elif args.command == "redrive":
+        run("ensemble-redrive.py", [DEFAULTS["queue"]] + extra)
+    elif args.command == "stats":
+        run("ensemble-stats-exporter.py", extra)
+    elif args.command == "recover":
+        run("embed-recovery.sh", extra)
+    elif args.command == "backup":
+        run(os.path.expanduser(
+            "~/.FlossWare/tools/backup-ensemble-data.sh"), extra)
+    elif args.command == "status":
+        import redis as redis_lib
+        sys.path.insert(0, TOOLS)
+        from queue_redis.store import RedisQueueStore
+        store = RedisQueueStore(
+            redis_lib.Redis.from_url(args.queue), namespace="ensemble")
+        stats = store.stats()
+        for lane in sorted(stats):
+            s = stats[lane]
+            print(f"  {lane}: pending={s.get('pending',0):,} "
+                  f"done={s.get('done',0):,} "
+                  f"failed={s.get('failed',0):,}")
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
