@@ -11,9 +11,15 @@ set -euo pipefail
 
 sudo -n dnf install -y -q podman git python3 2>/dev/null || sudo dnf install -y -q podman git python3
 
-# redis (queue + caches; maxmemory set by the guards timer on laptop-02)
+# redis (queue + caches). maxmemory is BAKED IN so a restart never comes
+# up unlimited (2026-12-02: crash-loop restarts booted with maxmemory 0
+# and the kernel OOM-killed the RDB load). noeviction = writes past the
+# ceiling are refused, never an OOM kill. The guards timer on laptop-02
+# remains as a belt-and-suspenders check.
 sudo -n podman run -d --replace --name redis --restart always \
-  -p 6379:6379 -v redisdata:/data docker.io/library/redis:7
+  -p 6379:6379 -v redisdata:/data \
+  docker.io/library/redis:7 \
+  redis-server --maxmemory 14gb --maxmemory-policy noeviction
 
 # postgres (outcomes/coverage/knowledge; trust auth inside firewall)
 sudo -n podman run -d --replace --name postgres --restart always \
