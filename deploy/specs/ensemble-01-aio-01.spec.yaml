@@ -9,7 +9,7 @@
 
 name: ensemble-01-aio-01
 substrate: vm-with-containers
-vm_host: 192.168.1.15
+vm_host: 192.168.1.76
 
 # --- in the VM (the instance's private members) ---
 lexical:

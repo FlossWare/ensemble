@@ -11,3 +11,4 @@ dist/
 .env
 .idea/
 /.ensemble/
+.claude/worktrees/

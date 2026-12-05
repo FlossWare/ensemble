@@ -338,12 +338,19 @@ def live_state(vm_host: str) -> dict:
     note), never per-member 'not running' noise."""
     state: dict = {}
     for path in ("~/ensemble-rebuild/gw.env", "/tmp/gw.env"):
-        # test -f returns rc 0 (with empty output) when absent —
-        # _ssh returns "" (reachable, no file), not None
-        env_raw = _ssh(vm_host, f"test -f {path} && cat {path}")
+        # B3/F1: an ALWAYS-rc-0 three-way probe — the shell prints
+        # __ABSENT__ when the file is missing, the file's content when
+        # present, and exits 0 in both cases so _ssh never conflates
+        # "file not there" with "ssh failed" (which returns None)
+        env_raw = _ssh(
+            vm_host,
+            f"if test -f {path}; then cat {path}; "
+            f"else echo __ABSENT__; fi")
         if env_raw is None:
             state["_unreachable"] = True
             return state
+        if env_raw.strip() == "__ABSENT__":
+            continue  # reachable, file missing — try the next path
         if env_raw:
             for line in env_raw.splitlines():
                 if "=" in line and not line.startswith("#"):

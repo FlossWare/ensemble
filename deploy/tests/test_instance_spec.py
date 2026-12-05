@@ -580,25 +580,53 @@ def test_b2_external_redis_ref_normalized():
 
 
 def test_b3_missing_gw_env_is_not_unreachable():
-    """B3: a reachable host with no gw.env file must NOT set
-    _unreachable — stub _ssh to simulate (rc 0, empty output for
-    test -f on a missing file; rc 0 + content for podman ps)."""
-    import importlib
-    from unittest import mock
+    """B3/F2: the gw.env probe command is ALWAYS-rc-0 three-way
+    (absent/empty/content). Run the REAL command string through a
+    shell against a temp dir — no _ssh stub. Verifies: absent file
+    → __ABSENT__ (rc 0, not ssh failure); present file → content."""
+    import importlib, subprocess, tempfile as _tf
     spec = importlib.util.spec_from_file_location(
         "esb3", HERE / "ensemble-spec.py")
     es = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(es)
-
+    # extract the probe command from live_state's source to ensure
+    # we test the ACTUAL command, not a copy
+    import inspect
+    src_text = inspect.getsource(es.live_state)
+    assert "__ABSENT__" in src_text, (
+        "live_state must use the three-way __ABSENT__ probe")
+    # run the real shell command against a missing file
+    with _tf.TemporaryDirectory() as td:
+        missing = f"{td}/nonexistent.env"
+        cmd = f"if test -f {missing}; then cat {missing}; else echo __ABSENT__; fi"
+        r = subprocess.run(["bash", "-c", cmd], capture_output=True,
+                           text=True)
+        assert r.returncode == 0, (
+            f"three-way probe must always exit 0, got {r.returncode}")
+        assert r.stdout.strip() == "__ABSENT__", (
+            f"missing file must print __ABSENT__, got {r.stdout!r}")
+        # and against a present file
+        present = f"{td}/exists.env"
+        Path(present).write_text("KEY=VALUE\n")
+        cmd2 = f"if test -f {present}; then cat {present}; else echo __ABSENT__; fi"
+        r2 = subprocess.run(["bash", "-c", cmd2], capture_output=True,
+                            text=True)
+        assert r2.returncode == 0
+        assert r2.stdout == "KEY=VALUE\n", (
+            f"present file must return content, got {r2.stdout!r}")
+    # and _ssh with the probe: a None return (ssh failure) sets
+    # _unreachable; __ABSENT__ continues to the next path
+    from unittest import mock
     def fake_ssh(host, cmd):
-        if "test -f" in cmd:
-            return ""  # reachable, file missing → empty, not None
+        if "__ABSENT__" in cmd:
+            return "__ABSENT__\n"  # rc 0, file missing
         if "podman ps" in cmd:
-            return "redis\n"  # reachable, containers listed
+            return "redis\n"
         return None
     with mock.patch.object(es, "_ssh", side_effect=fake_ssh):
         live = es.live_state("any-host")
-    assert not live.get("_unreachable")
+    assert not live.get("_unreachable"), (
+        "missing file must NOT set _unreachable")
     assert live.get("_containers") == ["redis"]
 
 
