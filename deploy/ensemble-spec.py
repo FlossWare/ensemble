@@ -113,9 +113,14 @@ def validate(spec: dict) -> list[str]:
     elif sub not in IMPLEMENTED_SUBSTRATES:
         errs.append(f"[{name}] substrate {sub!r} is valid but NOT yet "
                     f"implemented; implemented: {IMPLEMENTED_SUBSTRATES}")
-    if not spec.get("vm_host"):
+    vm_host = spec.get("vm_host")
+    if not vm_host:
         errs.append(f"[{name}] vm_host is required (F7: derived URLs "
                     f"need it; construction must match it)")
+    elif not isinstance(vm_host, str) or any(
+            c in vm_host for c in (" ", "\n", "\r", "\t")):
+        errs.append(f"[{name}] vm_host must be a single-line string "
+                    f"with no whitespace (C6: env-line injection)")
     for key in spec:
         if key in ("name", "substrate", "vm_host", "public"):
             continue
@@ -159,8 +164,11 @@ def validate(spec: dict) -> list[str]:
             if not ref:
                 errs.append(f"[{name}.{contract}] external placement "
                             f"requires ref")
-            elif isinstance(ref, str) and ref.strip().upper().startswith(
-                    "TODO"):
+            elif not isinstance(ref, str) or any(
+                    c in ref for c in ("\n", "\r")):
+                errs.append(f"[{name}.{contract}] ref must be a "
+                            f"single-line string (C6)")
+            elif ref.strip().upper().startswith("TODO"):
                 errs.append(f"[{name}.{contract}] ref is a TODO "
                             f"placeholder; set a real reference")
         else:
@@ -219,27 +227,40 @@ def validate(spec: dict) -> list[str]:
                                 and r.get("type")):
                             errs.append(f"[{name}.models] route[{i}] "
                                         f"needs name+url+type")
+                        elif not isinstance(r.get("url"), str) or any(
+                                c in r["url"]
+                                for c in (" ", "\n", "\r")):
+                            errs.append(f"[{name}.models] route[{i}] "
+                                        f"url must be single-line (C6)")
                         elif spec.get("public") and r.get("internal_only"):
                             errs.append(
                                 f"[{name}.models] route "
                                 f"{r.get('name')!r} is internal_only "
                                 f"but the spec declares public")
+            if not isinstance(spec.get("public", False), bool):
+                errs.append(f"[{name}] public must be a boolean")
     return errs
 
 
 # --- spec builders ------------------------------------------------------
 
 def default_spec(name: str = "ensemble-01",
-                 vm_host: str = "192.168.1.71") -> dict:
+                 vm_host: str = "") -> dict:
     """All-internal spec reproducing today's ensemble-01 construction
-    exactly (the parity baseline)."""
+    exactly (the parity baseline). C9: every CONSTRUCTED contract must
+    have a DEFAULT_PARAMS row — asserted at import, no StopIteration
+    at authoring time."""
     spec: dict = {
         "name": name,
         "substrate": "vm-with-containers",
         "vm_host": vm_host,
     }
     for contract in CONSTRUCTED:
-        impl = next(i for (c, i) in DEFAULT_PARAMS if c == contract)
+        rows = [impl for (c, impl) in DEFAULT_PARAMS if c == contract]
+        assert rows, (
+            f"C9: no DEFAULT_PARAMS row for constructed contract "
+            f"{contract!r} — the tables are out of sync")
+        impl = rows[0]
         spec[contract] = {
             "impl": impl,
             "placement": "internal",
@@ -254,10 +275,12 @@ def default_spec(name: str = "ensemble-01",
 
 
 def generate_spec(overrides: list[tuple[str, str, str]], vm_host: str,
-                  name: str) -> dict:
+                  name: str, refs: dict[str, str] | None = None) -> dict:
     """Flag-driven authoring over the default. F5: an impl switch
     REPLACES params with the new impl's defaults (never keeps the old
-    realization's params)."""
+    realization's params). C3: an external binding REQUIRES --ref —
+    no TODO placeholders (validate would reject them anyway)."""
+    refs = refs or {}
     spec = default_spec(name, vm_host)
     for contract, impl, placement in overrides:
         if contract not in CONTRACTS:
@@ -266,6 +289,9 @@ def generate_spec(overrides: list[tuple[str, str, str]], vm_host: str,
         if impl not in CONTRACTS[contract]["impls"]:
             sys.exit(f"unknown impl {impl!r} for {contract}; "
                      f"realizations: {CONTRACTS[contract]['impls']}")
+        if placement == "external" and not refs.get(contract):
+            sys.exit(f"external binding {contract}={impl} requires "
+                     f"--ref {contract}=VALUE (C3: no TODO refs)")
         binding = spec[contract]
         old_impl = binding.get("impl")
         binding["impl"] = impl
@@ -278,20 +304,22 @@ def generate_spec(overrides: list[tuple[str, str, str]], vm_host: str,
             binding["params"] = dict(
                 DEFAULT_PARAMS.get((contract, impl), {}))
         if placement == "external":
-            binding["ref"] = f"TODO: set ref for external {contract}"
+            binding["ref"] = refs[contract]
     return spec
 
 
 # --- drift detection ----------------------------------------------------
 
-def _ssh(vm_host: str, cmd: str) -> str:
+def _ssh(vm_host: str, cmd: str) -> str | None:
+    """None = UNREACHABLE (distinct from empty output — C5: diff must
+    not conflate 'cannot read' with 'nothing running')."""
     try:
         r = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", f"fedora@{vm_host}", cmd],
             capture_output=True, text=True, timeout=30)
-        return r.stdout if r.returncode == 0 else ""
+        return r.stdout if r.returncode == 0 else None
     except (subprocess.TimeoutExpired, OSError):
-        return ""
+        return None
 
 
 def live_state(vm_host: str) -> dict:
@@ -301,6 +329,9 @@ def live_state(vm_host: str) -> dict:
     state: dict = {}
     for path in ("~/ensemble-rebuild/gw.env", "/tmp/gw.env"):
         env_raw = _ssh(vm_host, f"cat {path} 2>/dev/null")
+        if env_raw is None:
+            state["_unreachable"] = True
+            return state
         if env_raw:
             for line in env_raw.splitlines():
                 if "=" in line and not line.startswith("#"):
@@ -309,36 +340,39 @@ def live_state(vm_host: str) -> dict:
                         state.setdefault(k, v)
             break  # first existing path wins
     ps = _ssh(vm_host, "sudo -n podman ps --format '{{.Names}}' 2>/dev/null")
-    state["_containers"] = sorted(ps.split())
+    state["_containers"] = sorted(ps.split()) if ps else []
     return state
 
 
 def queue_url(spec: dict) -> str:
     """F6: derive the queue URL from placement + impl + port. External
-    queues use their ref; internal redis uses vm_host:port."""
+    queues use their ref; internal redis uses vm_host:port. C7: params
+    guarded against non-dict values."""
     q = spec.get("queue", {})
     if not isinstance(q, dict):
         return ""
     if q.get("placement") == "external":
         return str(q.get("ref", ""))
-    port = (q.get("params") or {}).get("port", 6379)
+    params = q.get("params")
+    port = params.get("port", 6379) if isinstance(params, dict) else 6379
     return f"redis://{spec.get('vm_host', '')}:{port}/0"
 
 
 def diff(spec: dict, vm_host: str) -> list[str]:
-    """Compare a spec against a live instance. Returns drift notes."""
+    """Compare a spec against a live instance. Returns drift notes.
+    C5: an unreachable host is its own note, NOT per-member 'not
+    running' noise. The queue URL is compared even when the live
+    value is missing (missing = drift when the spec has one). The
+    duplicate redis check is gone (the CONSTRUCTED loop covers it)."""
     live = live_state(vm_host)
+    if live.get("_unreachable"):
+        return [f"UNREACHABLE: {vm_host} did not answer ssh — cannot "
+                f"diff (this is not drift)"]
     notes: list[str] = []
     want_q = queue_url(spec)
     got_q = live.get("ENSEMBLE_QUEUE_URL", "")
-    if got_q and want_q and got_q != want_q:
-        notes.append(f"queue: spec wants {want_q}, live has {got_q}")
-    q = spec.get("queue", {})
-    if (isinstance(q, dict) and q.get("placement") == "internal"
-            and q.get("impl") == "redis"
-            and "redis" not in live.get("_containers", [])):
-        notes.append("queue: spec says internal redis but the "
-                     "container is not running")
+    if want_q and got_q != want_q:
+        notes.append(f"queue: spec wants {want_q}, live has {got_q!r}")
     for c in CONSTRUCTED:
         binding = spec.get(c, {})
         if not isinstance(binding, dict):
@@ -366,10 +400,14 @@ def main() -> None:
         return
     cmd = argv[0]
     if cmd == "default":
-        name = _opt(argv, "--name", "ensemble-01")
-        host = _opt(argv, "--vm-host", "192.168.1.71")
-        print(yaml.safe_dump(default_spec(name, host), sort_keys=False),
-              end="")
+        import argparse
+        p = argparse.ArgumentParser(prog="ensemble-spec.py default")
+        p.add_argument("--name", default="ensemble-01")
+        p.add_argument("--vm-host", required=True,
+                       help="the instance's IP on its network")
+        args = p.parse_args(argv[1:])
+        print(yaml.safe_dump(default_spec(args.name, args.vm_host),
+                              sort_keys=False), end="")
         return
     if cmd == "validate":
         if len(argv) < 2:
@@ -384,25 +422,39 @@ def main() -> None:
               f"({len(spec)} top-level keys)")
         return
     if cmd == "generate":
-        overrides: list[tuple[str, str, str]] = []
-        vm_host = _opt(argv, "--vm-host", "192.168.1.71")
-        name = _opt(argv, "--name", "ensemble-01")
-        i = 1
-        while i < len(argv):
-            if argv[i] == "--binding" and i + 1 < len(argv):
-                try:
-                    c, rest = argv[i + 1].split("=", 1)
-                    if ":" in rest:
-                        impl, placement = rest.split(":", 1)
-                    else:
-                        impl, placement = rest, "internal"
-                    overrides.append((c, impl, placement))
-                except ValueError:
-                    sys.exit("--binding contract=impl[:placement]")
-                i += 2
-            else:
-                i += 1
-        spec = generate_spec(overrides, vm_host, name)
+        import argparse
+        p = argparse.ArgumentParser(prog="ensemble-spec.py generate")
+        p.add_argument("--binding", action="append", default=[],
+                       metavar="CONTRACT=IMPL[:PLACEMENT]")
+        p.add_argument("--ref", action="append", default=[],
+                       metavar="CONTRACT=VALUE",
+                       help="required when a binding is external")
+        p.add_argument("--vm-host", required=True,
+                       help="the instance's IP on its network")
+        p.add_argument("--name", default="ensemble-01")
+        try:
+            args = p.parse_args(argv[1:])
+        except SystemExit:
+            raise
+        overrides = []
+        for b in args.binding:
+            try:
+                c, rest = b.split("=", 1)
+                if ":" in rest:
+                    impl, placement = rest.split(":", 1)
+                else:
+                    impl, placement = rest, "internal"
+                overrides.append((c, impl, placement))
+            except ValueError:
+                sys.exit(f"--binding contract=impl[:placement], got {b!r}")
+        refs = {}
+        for r in args.ref:
+            try:
+                c, v = r.split("=", 1)
+                refs[c] = v
+            except ValueError:
+                sys.exit(f"--ref contract=VALUE, got {r!r}")
+        spec = generate_spec(overrides, args.vm_host, args.name, refs)
         errs = validate(spec)
         if errs:
             for e in errs:

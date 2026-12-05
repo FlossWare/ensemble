@@ -85,15 +85,19 @@ def construction_plan(spec: dict, force: bool = False) -> dict:
                 and binding.get("placement") == "external":
             plan["externals"].append(
                 {"contract": contract, "ref": binding.get("ref")})
-    # F6: derived env from placement + impl + port
+    # F6: derived env from placement + impl + port. R9 (re-review):
+    # the embed URL comes ONLY from an embed-type route in the spec —
+    # NO hardcoded LAN fallback (a public instance on another network
+    # would silently get the wrong embedder).
     routes = []
     models = spec.get("models")
     if isinstance(models, dict):
         params = models.get("params")
         if isinstance(params, dict):
             routes = params.get("routes") or []
-    embed = next((r["url"] for r in routes if r.get("type") == "embed"),
-                 "http://192.168.1.21:8771")
+    embed = next(
+        (r.get("url") for r in routes
+         if isinstance(r, dict) and r.get("type") == "embed"), None)
     plan["env"] = {
         "ENSEMBLE_VM_HOST": plan["vm_host"],
         "ENSEMBLE_EMBED_URL": embed,
@@ -102,27 +106,56 @@ def construction_plan(spec: dict, force: bool = False) -> dict:
     return plan
 
 
-def render_gw_env(plan: dict, token_line: str) -> str:
+MANAGED_KEYS = {"ENSEMBLE_VM_HOST", "ENSEMBLE_EMBED_URL",
+                "ENSEMBLE_QUEUE_URL", "ENSEMBLE_GATEWAY_TOKEN"}
+
+
+def render_gw_env(plan: dict, token_line: str,
+                  existing: str | None = None) -> str:
     """The generated gw.env content. The token line is passed separately
-    (secrets are referenced, never embedded in specs)."""
+    (secrets are referenced, never embedded in specs). EXTRA keys the
+    operator added (entity flags, model routes env, ...) are PRESERVED
+    on re-runs — a rewrite must not silently drop them."""
     lines = [f"ENSEMBLE_VM_HOST={plan['env']['ENSEMBLE_VM_HOST']}",
              f"ENSEMBLE_EMBED_URL={plan['env']['ENSEMBLE_EMBED_URL']}",
              f"ENSEMBLE_QUEUE_URL={plan['env']['ENSEMBLE_QUEUE_URL']}",
              token_line]
+    if existing:
+        for line in existing.splitlines():
+            if "=" in line and not line.startswith("#") \
+                    and line.split("=", 1)[0] not in MANAGED_KEYS:
+                lines.append(line)
     return "\n".join(lines) + "\n"
 
 
 def _atomic_write_0600(path: Path, content: str) -> None:
     """F8: write via temp file at mode 0600 then rename — no umask
-    window on a file holding the gateway token."""
+    window on a file holding the gateway token. The write loops
+    (a short os.write must never rename a truncated gw.env); the
+    handler closes exactly once, unlinks the temp on failure, and
+    re-raises the ORIGINAL error."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".gw.env.")
+    closed = False
     try:
-        os.write(fd, content.encode())
+        data = content.encode()
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
         os.close(fd)
+        closed = True
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except Exception:
-        os.close(fd) if not os.close(fd) else None
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
         raise
 
 
@@ -137,27 +170,53 @@ def _extract_token_line(path: Path) -> str | None:
     return None
 
 
-def _local_matches_vm_host(vm_host: str) -> bool:
-    """F7: refuse to construct on the wrong machine."""
+def _local_ipv4s() -> set[str]:
+    """All IPv4 addresses configured on this box's interfaces (C2:
+    on-box enumeration, not hostname DNS — a hostname lookup returns
+    one address, often loopback, and false-rejects the correct
+    machine)."""
+    ips: set[str] = set()
     try:
-        local = socket.gethostbyname(socket.gethostname())
-        return local == vm_host
-    except OSError:
+        out = subprocess.run(["ip", "-4", "-o", "addr"],
+                             capture_output=True, text=True,
+                             timeout=10).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[2] not in ("lo",):
+                for token in parts[3:]:
+                    if "/" in token:
+                        ips.add(token.split("/", 1)[0])
+                        break
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ips
+
+
+def _local_matches_vm_host(vm_host: str) -> bool:
+    """F7/C2: refuse to construct on the wrong machine. The spec's
+    vm_host must be one of THIS box's actual interface addresses."""
+    if not isinstance(vm_host, str) or not vm_host.strip():
         return False
+    return vm_host.strip() in _local_ipv4s()
 
 
 def main() -> None:
-    argv = sys.argv[1:]
-    if not argv or argv[0].startswith("--"):
-        sys.exit(__doc__)
-    spec_path = Path(argv[0])
-    dry = "--dry-run" in argv
-    force = "--force" in argv
-    out_dir = None
-    if "--out-dir" in argv:
-        idx = argv.index("--out-dir")
-        if idx + 1 < len(argv):
-            out_dir = Path(argv[idx + 1])
+    import argparse
+    p = argparse.ArgumentParser(
+        prog="ensemble-construct.py",
+        description=__doc__.split("Usage:")[0])
+    p.add_argument("spec", help="path to the instance spec YAML")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the plan without executing")
+    p.add_argument("--force", action="store_true",
+                   help="allow replacing running containers")
+    p.add_argument("--out-dir", metavar="DIR",
+                   help="REQUIRED for real construction (gw.env target)")
+    args = p.parse_args()
+    spec_path = Path(args.spec)
+    dry = args.dry_run
+    force = args.force
+    out_dir = Path(args.out_dir) if args.out_dir else None
     spec = yaml.safe_load(spec_path.read_text())
     errs = validate(spec)
     if errs:
@@ -165,6 +224,12 @@ def main() -> None:
             print(f"INVALID SPEC: {e}", file=sys.stderr)
         sys.exit(1)
     plan = construction_plan(spec, force)
+    # R9: an embed route is REQUIRED — construction without one would
+    # write a None embed URL into gw.env
+    if not plan["env"]["ENSEMBLE_EMBED_URL"]:
+        sys.exit("REFUSED: the spec has no embed-type model route; "
+                 "the embed URL must be declared (add a route with "
+                 "type: embed to models.params.routes)")
     if dry:
         print(f"# construction plan for {plan['name']} "
               f"(substrate: {plan['substrate']}) — DRY RUN")
@@ -204,29 +269,46 @@ def main() -> None:
                      f"(rc={r.returncode}); construction aborted")
     # gw.env: atomic 0600 write, token preserved exactly (F8)
     gw = out_dir / "gw.env"
-    token_line = _extract_token_line(gw)
+    had_previous = gw.exists()
+    existing_text = gw.read_text() if had_previous else None
+    token_line = _extract_token_line(gw) if had_previous else None
     token_is_new = token_line is None
+    # an EMPTY token line is as good as none — mint a fresh one
+    if token_line is not None \
+            and not token_line.split("=", 1)[1].strip():
+        token_line = None
+        token_is_new = True
     if token_is_new:
         tok = base64.b64encode(os.urandom(24)).decode()
         tok = tok.replace("/", "").replace("+", "").replace("=", "")
         token_line = f"ENSEMBLE_GATEWAY_TOKEN={tok}"
-    # backup the previous file before replace (F8)
-    if gw.exists():
+    # backup the previous file through the same atomic-0600 helper
+    # (F8: no umask window, no partial backup) — re-runs only; a true
+    # first run has nothing to back up
+    if had_previous:
         backup = gw.with_suffix(".env.bak")
-        backup.write_bytes(gw.read_bytes())
-        os.chmod(backup, 0o600)
-    _atomic_write_0600(gw, render_gw_env(plan, token_line))
+        _atomic_write_0600(backup, existing_text)
+    _atomic_write_0600(gw, render_gw_env(plan, token_line,
+                                          existing_text))
     print(f"generated {gw} (token "
-          f"{'NEW' if token_is_new else 'preserved'}; "
-          f"previous backed up)" if gw.exists() else "")
-    # F10: sudo'd, fail loud, shown in the plan
+          f"{'NEW' if token_is_new else 'preserved'}"
+          + ("; previous backed up to "
+             f"{gw.with_suffix('.env.bak')}" if had_previous else "")
+          + ")")
+    # F10: sudo'd, fail loud, shown in the plan. A failure HERE leaves
+    # partial state: provisioned members + new gw.env in place — say
+    # so explicitly (the review: "aborted" was a lie).
     r = subprocess.run(
         ["sudo", "-n", "systemctl", "enable", "--now",
          "podman-restart.service"])
     if r.returncode != 0:
-        sys.exit("FAIL: podman-restart.service could not be enabled "
-                 "(sudo -n systemctl); containers will not survive "
-                 "reboot — construction aborted at the boot step")
+        sys.exit(
+            "FAIL: podman-restart.service could not be enabled "
+            "(sudo -n systemctl). PARTIAL STATE: all provisioned "
+            f"members are UP and {gw} is WRITTEN (token "
+            f"{'NEW — save it now' if token_is_new else 'preserved'}). "
+            "Recovery: fix systemctl manually, or re-run construction "
+            "with --force to replace the members.")
     print(f"CONSTRUCTION COMPLETE: {plan['name']} "
           f"({len(plan['steps'])} internal members, "
           f"{len(plan['externals'])} external bindings)")

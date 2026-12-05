@@ -4,8 +4,8 @@
 set -euo pipefail
 
 # F9 (review): refuse to replace a RUNNING container unless forced
-if sudo -n podman ps --format '{{.Names}}' 2>/dev/null | grep -qx     && [ "${ENSEMBLE_PROVISION_FORCE:-0}" != "1" ]; then
-  echo "REFUSED:  container is RUNNING; set ENSEMBLE_PROVISION_FORCE=1 to replace." >&2
+if sudo -n podman ps --format '{{.Names}}' 2>/dev/null | grep -qx opensearch && [ "${ENSEMBLE_PROVISION_FORCE:-0}" != "1" ]; then
+  echo "REFUSED: opensearch container is RUNNING; set ENSEMBLE_PROVISION_FORCE=1 to replace." >&2
   exit 1
 fi
 

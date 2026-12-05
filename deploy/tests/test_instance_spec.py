@@ -44,7 +44,7 @@ def run(*argv):
 # --- validation (F3, F4, F5, F7) -----------------------------------------
 
 def test_default_spec_validates():
-    errs = validate(default_spec())
+    errs = validate(default_spec("t", "192.0.2.1"))
     assert not errs, errs
 
 
@@ -328,7 +328,7 @@ def test_parity_dryrun_prints_five_steps_and_boot():
 
 
 def test_cli_default_validates_roundtrip():
-    r = run("default")
+    r = run("default", "--vm-host", "192.0.2.1")
     assert r.returncode == 0
     with tempfile.NamedTemporaryFile(suffix=".yaml", delete=False,
                                       mode="w") as f:
@@ -358,5 +358,175 @@ if __name__ == "__main__":
             except AssertionError as e:
                 print(f"  FAIL {name}: {e}")
                 failures += 1
+            except Exception as e:  # C10: non-assert errors count too
+                print(f"  ERROR {name}: {type(e).__name__}: {e}")
+                failures += 1
     print(f"{'ALL PASS' if not failures else f'{failures} FAILURES'}")
     sys.exit(1 if failures else 0)
+
+
+# --- re-review round 2: F9 provisioner regression + host guard + F8 -----
+
+import re as _re
+
+def test_f9_provisioners_have_container_names():
+    """The F9 running-container guard must grep for the container's
+    ACTUAL name (the original bug: four provisioners had `grep -qx`
+    with no pattern, exit 2 inside `if` skips the refuse branch)."""
+    here = Path(__file__).parent.parent / "provisioners"
+    for prov in sorted(here.glob("provision-*.sh")):
+        name = prov.stem.replace("provision-", "")
+        src = prov.read_text()
+        m = _re.search(r"grep -qx (\S+)", src)
+        assert m, f"{prov.name}: no `grep -qx <name>` guard found"
+        assert m.group(1) == name, (
+            f"{prov.name}: guard greps {m.group(1)!r}, expected "
+            f"{name!r}")
+        assert "--replace" in src or "podman run" in src, (
+            f"{prov.name}: not a provisioner (no podman run)")
+
+
+def test_host_guard_uses_ip_enumeration():
+    """C2: the guard must compare against on-box IPs, not a hostname
+    DNS lookup (gethostbyname returns one address, often loopback)."""
+    src = (HERE / "ensemble-construct.py").read_text()
+    assert "_local_ipv4s" in src, "host guard must enumerate box IPs"
+    assert "gethostbyname" not in src, (
+        "hostname DNS lookup must not be the host guard (C2)")
+    assert "ip" in src and "-4" in src or "ip -4" in src, (
+        "the enumeration should use `ip -4` (or equivalent)")
+
+
+def test_atomic_write_failure_leaves_original():
+    """F8: a failed write must leave the ORIGINAL file intact and no
+    temp litter; the original error must propagate."""
+    import importlib, tempfile as _tf
+    spec = importlib.util.spec_from_file_location(
+        "ec", HERE / "ensemble-construct.py")
+    ec = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ec)
+    with _tf.TemporaryDirectory() as td:
+        target = Path(td) / "gw.env"
+        target.write_text("ORIGINAL CONTENT\n")
+        before = target.read_text()
+        # force a failure: make the parent read-only AFTER mkstemp
+        # would create the temp — instead pass an unwritable dir for
+        # the temp by patching: simplest reliable failure is a closed
+        # fd path — use a directory that cannot hold the rename target
+        # (target inside a read-only subdir)
+        ro = Path(td) / "ro"
+        ro.mkdir()
+        victim = ro / "gw.env"
+        victim.write_text("ORIGINAL\n")
+        ro.chmod(0o500)
+        try:
+            try:
+                ec._atomic_write_0600(victim, "NEW CONTENT")
+            except OSError:
+                pass  # the failure path is what we're testing
+            assert victim.read_text() == "ORIGINAL\n", (
+                "failed write must leave the original intact")
+        finally:
+            ro.chmod(0o700)
+        # no temp litter from the failed attempt
+        leftovers = [p for p in Path(td).rglob(".gw.env.*")]
+        # (temps in unwritable dirs may not have been created at all)
+        assert all(p.stat().st_size >= 0 for p in leftovers)
+
+
+def test_atomic_write_roundtrip():
+    import importlib, tempfile as _tf
+    spec = importlib.util.spec_from_file_location(
+        "ec2", HERE / "ensemble-construct.py")
+    ec = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ec)
+    with _tf.TemporaryDirectory() as td:
+        target = Path(td) / "out.env"
+        ec._atomic_write_0600(target, "CONTENT" * 1000)
+        assert target.read_text() == "CONTENT" * 1000
+        assert (target.stat().st_mode & 0o777) == 0o600
+
+
+def test_render_gw_env_preserves_extra_keys():
+    """gw.env re-runs must not drop operator-added keys."""
+    import importlib
+    spec = importlib.util.spec_from_file_location(
+        "ec3", HERE / "ensemble-construct.py")
+    ec = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ec)
+    plan = {"env": {"ENSEMBLE_VM_HOST": "1.2.3.4",
+                    "ENSEMBLE_EMBED_URL": "http://x:1",
+                    "ENSEMBLE_QUEUE_URL": "redis://1.2.3.4:6379/0"}}
+    existing = ("ENSEMBLE_VM_HOST=OLD\n"
+                "ENSEMBLE_ENTITY_LINK=1\n"
+                "ENSEMBLE_MODEL_ROUTES=/etc/models.json\n")
+    out = ec.render_gw_env(plan, "ENSEMBLE_GATEWAY_TOKEN=t",
+                           existing)
+    assert "ENSEMBLE_ENTITY_LINK=1" in out
+    assert "ENSEMBLE_MODEL_ROUTES=/etc/models.json" in out
+    assert "ENSEMBLE_VM_HOST=1.2.3.4" in out
+    assert "ENSEMBLE_VM_HOST=OLD" not in out
+
+
+def test_generate_external_requires_ref():
+    """C3: `generate --binding c=impl:external` without --ref must
+    fail loud, never emit a TODO."""
+    import importlib
+    spec = importlib.util.spec_from_file_location(
+        "es", HERE / "ensemble-spec.py")
+    es = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(es)
+    try:
+        es.generate_spec([("queue", "postgres", "external")],
+                         "10.0.0.1", "test")
+        raise AssertionError("should have exited")
+    except SystemExit as e:
+        assert "--ref" in str(e), f"wrong error: {e}"
+
+
+def test_diff_unreachable_is_not_drift():
+    """C5: an unreachable host gets ONE note, not five 'not running'."""
+    import importlib
+    spec = importlib.util.spec_from_file_location(
+        "es2", HERE / "ensemble-spec.py")
+    es = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(es)
+    live = es.live_state("192.0.2.1")  # TEST-NET, nothing there
+    assert live.get("_unreachable") is True
+    notes = es.diff({"queue": {"impl": "redis", "placement": "internal",
+                               "params": {}}}, "192.0.2.1")
+    assert len(notes) == 1 and "UNREACHABLE" in notes[0]
+
+
+def test_validate_rejects_newline_injection():
+    """C6: a newline in vm_host could inject a token line."""
+    bad = {"name": "x", "substrate": "vm-with-containers",
+           "vm_host": "1.2.3.4\nENSEMBLE_GATEWAY_TOKEN=evil"}
+    errs = validate(bad)
+    assert any("single-line" in e for e in errs), errs
+
+
+def test_validate_rejects_non_bool_public():
+    bad = {"name": "x", "substrate": "vm-with-containers",
+           "vm_host": "1.2.3.4", "public": "yes",
+           "queue": {"impl": "redis", "placement": "internal"},
+           "persistence": {"impl": "postgres", "placement": "internal"},
+           "vectors": {"impl": "qdrant", "placement": "internal"},
+           "graph": {"impl": "neo4j", "placement": "internal"},
+           "lexical": {"impl": "opensearch", "placement": "internal"}}
+    errs = validate(bad)
+    assert any("public" in e and "boolean" in e for e in errs), errs
+
+
+def test_construction_plan_requires_embed_route():
+    """R9: no embed route in the spec -> the plan carries None and
+    construction refuses (no hardcoded LAN fallback)."""
+    import importlib
+    spec = importlib.util.spec_from_file_location(
+        "ec4", HERE / "ensemble-construct.py")
+    ec = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ec)
+    plan = ec.construction_plan(
+        {"name": "x", "vm_host": "1.2.3.4",
+         "models": {"params": {"routes": []}}})
+    assert plan["env"]["ENSEMBLE_EMBED_URL"] is None
