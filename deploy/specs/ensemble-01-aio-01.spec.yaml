@@ -72,5 +72,35 @@ feed:
   impl: gateway-method
   placement: internal
 
+# --- engine services (same architecture as laptop-02's VM post-#123):
+# --- learning, memory, compression deployed IN the VM, connecting
+# --- to the external PG on server-ap for state ---
+learning:
+  impl: ensemble-learning
+  placement: internal
+  ref: localhost:8969
+  params:
+    dsn_env: ENSEMBLE_PG_DSN
+
+memory:
+  impl: ensemble-memory
+  placement: internal
+  ref: localhost:8967
+  params:
+    dsn_env: ENSEMBLE_PG_DSN
+
+compression:
+  impl: ensemble-compression
+  placement: internal
+  ref: localhost:8792
+
+workers:
+  impl: ensemble-workers
+  placement: internal
+  count: 3
+  params:
+    queue_url: redis://192.168.1.4:6379/0
+    embed_url: http://localhost:8890
+
 # --- PUBLIC flag: the constructor refuses internal_only routes ---
 public: true
