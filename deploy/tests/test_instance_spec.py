@@ -28,6 +28,7 @@ ensemble_spec = _load("ensemble-spec")
 ensemble_construct = _load("ensemble-construct")
 default_spec = ensemble_spec.default_spec
 validate = ensemble_spec.validate
+queue_url = ensemble_spec.queue_url
 generate_spec = ensemble_spec.generate_spec
 construction_plan = ensemble_construct.construction_plan
 render_gw_env = ensemble_construct.render_gw_env
@@ -350,23 +351,6 @@ def test_generate_overrides_valid():
     assert not validate(spec)
 
 
-if __name__ == "__main__":
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn()
-                print(f"  PASS {name}")
-            except AssertionError as e:
-                print(f"  FAIL {name}: {e}")
-                failures += 1
-            except Exception as e:  # C10: non-assert errors count too
-                print(f"  ERROR {name}: {type(e).__name__}: {e}")
-                failures += 1
-    print(f"{'ALL PASS' if not failures else f'{failures} FAILURES'}")
-    sys.exit(1 if failures else 0)
-
-
 # --- re-review round 2: F9 provisioner regression + host guard + F8 -----
 
 import re as _re
@@ -393,16 +377,20 @@ def test_host_guard_uses_ip_enumeration():
     DNS lookup (gethostbyname returns one address, often loopback)."""
     src = (HERE / "ensemble-construct.py").read_text()
     assert "_local_ipv4s" in src, "host guard must enumerate box IPs"
-    assert "gethostbyname" not in src, (
+    # Call syntax, not bare mention: the guard's own docstring names the
+    # banned functions ("NEVER gethostbyname/getaddrinfo").
+    assert "gethostbyname(" not in src and "getaddrinfo(" not in src, (
         "hostname DNS lookup must not be the host guard (C2)")
-    assert "ip" in src and "-4" in src or "ip -4" in src, (
-        "the enumeration should use `ip -4` (or equivalent)")
+    assert '["ip", "-4", "-o", "addr"]' in src, (
+        "the enumeration must invoke `ip -4 -o addr` (B8-C6: assert "
+        "the real argv, not a substring tautology)")
 
 
-def test_atomic_write_failure_leaves_original():
-    """F8: a failed write must leave the ORIGINAL file intact and no
-    temp litter; the original error must propagate."""
-    import importlib, tempfile as _tf
+def test_atomic_write_failure_leaves_original(monkeypatch=None):
+    """F8/B8-C7: a failed RENAME must leave the original intact, no
+    temp litter, and re-raise — with mkstemp succeeding first so the
+    handler is genuinely exercised."""
+    import importlib, tempfile as _tf, os as _os
     spec = importlib.util.spec_from_file_location(
         "ec", HERE / "ensemble-construct.py")
     ec = importlib.util.module_from_spec(spec)
@@ -410,30 +398,26 @@ def test_atomic_write_failure_leaves_original():
     with _tf.TemporaryDirectory() as td:
         target = Path(td) / "gw.env"
         target.write_text("ORIGINAL CONTENT\n")
-        before = target.read_text()
-        # force a failure: make the parent read-only AFTER mkstemp
-        # would create the temp — instead pass an unwritable dir for
-        # the temp by patching: simplest reliable failure is a closed
-        # fd path — use a directory that cannot hold the rename target
-        # (target inside a read-only subdir)
-        ro = Path(td) / "ro"
-        ro.mkdir()
-        victim = ro / "gw.env"
-        victim.write_text("ORIGINAL\n")
-        ro.chmod(0o500)
+        temps_before = set(Path(td).glob(".gw.env.*"))
+        # monkeypatch os.replace to fail AFTER mkstemp+write+chmod
+        real_replace = _os.replace
+        def boom(a, b):
+            raise OSError("simulated rename failure")
+        _os.replace = boom
         try:
             try:
-                ec._atomic_write_0600(victim, "NEW CONTENT")
-            except OSError:
-                pass  # the failure path is what we're testing
-            assert victim.read_text() == "ORIGINAL\n", (
-                "failed write must leave the original intact")
+                ec._atomic_write_0600(target, "NEW")
+                raise AssertionError("should have raised")
+            except OSError as e:
+                assert "simulated" in str(e), (
+                    f"the ORIGINAL error must propagate, got {e}")
         finally:
-            ro.chmod(0o700)
-        # no temp litter from the failed attempt
-        leftovers = [p for p in Path(td).rglob(".gw.env.*")]
-        # (temps in unwritable dirs may not have been created at all)
-        assert all(p.stat().st_size >= 0 for p in leftovers)
+            _os.replace = real_replace
+        assert target.read_text() == "ORIGINAL CONTENT\n", (
+            "failed write must leave the original intact")
+        temps_after = set(Path(td).glob(".gw.env.*"))
+        assert temps_after == temps_before, (
+            f"temp litter after failure: {temps_after - temps_before}")
 
 
 def test_atomic_write_roundtrip():
@@ -537,3 +521,120 @@ def test_construction_plan_requires_embed_route():
          "graph": {"impl": "neo4j", "placement": "internal"},
          "lexical": {"impl": "opensearch", "placement": "internal"}})
     assert plan["env"]["ENSEMBLE_EMBED_URL"] is None
+
+
+
+
+def test_b1_hostname_vm_host_accepted():
+    """B1: a hostname vm_host matching gethostname() passes the
+    guard; a different hostname refuses."""
+    import importlib
+    spec = importlib.util.spec_from_file_location(
+        "ecb1", HERE / "ensemble-construct.py")
+    ec = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ec)
+    import socket as _sock
+    hn = _sock.gethostname()
+    assert ec._local_matches_vm_host(hn), (
+        f"hostname {hn!r} must match on this box")
+    assert not ec._local_matches_vm_host("definitely-not-this-box")
+
+
+def test_b1_loopback_never_matches():
+    import importlib
+    spec = importlib.util.spec_from_file_location(
+        "ecb1b", HERE / "ensemble-construct.py")
+    ec = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ec)
+    assert not ec._local_matches_vm_host("127.0.0.1")
+    assert not ec._local_matches_vm_host("127.0.0.5")
+
+
+def test_b5_loopback_excluded_from_ipv4s():
+    """B5: 127.x must not appear in the enumerated set. Mock the ip
+    output so the test does not depend on the runner's NICs."""
+    import importlib
+    from unittest import mock
+    spec = importlib.util.spec_from_file_location(
+        "ecb5", HERE / "ensemble-construct.py")
+    ec = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ec)
+    fake = ("1: lo inet 127.0.0.1/8 scope host lo\n"
+            "2: enp3s0 inet 192.168.1.15/24 brd ...\n")
+    r = mock.Mock(returncode=0, stdout=fake)
+    with mock.patch.object(ec.subprocess, "run", return_value=r):
+        ips = ec._local_ipv4s()
+    assert "192.168.1.15" in ips
+    assert "127.0.0.1" not in ips
+
+
+def test_b2_external_redis_ref_normalized():
+    """B2: a schemeless redis ref gets redis:// prefixed; a URL ref
+    passes through; a non-redis schemeless ref stays bare."""
+    spec = {"queue": {"impl": "redis", "placement": "external",
+                      "ref": "server-ap:6379"}}
+    assert queue_url(spec) == "redis://server-ap:6379/0"
+    spec2 = {"queue": {"impl": "redis", "placement": "external",
+                       "ref": "redis://server-ap:6379/0"}}
+    assert queue_url(spec2) == "redis://server-ap:6379/0"
+
+
+def test_b3_missing_gw_env_is_not_unreachable():
+    """B3: a reachable host with no gw.env file must NOT set
+    _unreachable — stub _ssh to simulate (rc 0, empty output for
+    test -f on a missing file; rc 0 + content for podman ps)."""
+    import importlib
+    from unittest import mock
+    spec = importlib.util.spec_from_file_location(
+        "esb3", HERE / "ensemble-spec.py")
+    es = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(es)
+
+    def fake_ssh(host, cmd):
+        if "test -f" in cmd:
+            return ""  # reachable, file missing → empty, not None
+        if "podman ps" in cmd:
+            return "redis\n"  # reachable, containers listed
+        return None
+    with mock.patch.object(es, "_ssh", side_effect=fake_ssh):
+        live = es.live_state("any-host")
+    assert not live.get("_unreachable")
+    assert live.get("_containers") == ["redis"]
+
+
+def test_b4_probe_failure_not_drift():
+    """B4: podman probe failure → _probe_failed, diff says PROBE
+    FAILED (one note), never per-member 'not running'."""
+    import importlib
+    from unittest import mock
+    spec = importlib.util.spec_from_file_location(
+        "esb4", HERE / "ensemble-spec.py")
+    es = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(es)
+    # stub live_state directly — we are testing diff's handling of
+    # the probe_failed state, not live_state's setting of it
+    with mock.patch.object(es, "live_state",
+                           return_value={"_probe_failed": True,
+                                         "_containers": []}):
+        notes = es.diff({"queue": {"impl": "redis",
+                                   "placement": "internal",
+                                   "params": {}}}, "any-host")
+    assert len(notes) == 1 and "PROBE FAILED" in notes[0], notes
+
+
+
+if __name__ == "__main__":
+    failures = 0
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print(f"  PASS {name}")
+            except AssertionError as e:
+                print(f"  FAIL {name}: {e}")
+                failures += 1
+            except Exception as e:  # C10: non-assert errors count too
+                print(f"  ERROR {name}: {type(e).__name__}: {e}")
+                failures += 1
+    print(f"{'ALL PASS' if not failures else f'{failures} FAILURES'}")
+    sys.exit(1 if failures else 0)

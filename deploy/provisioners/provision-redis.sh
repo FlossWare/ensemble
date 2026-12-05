@@ -17,7 +17,8 @@ VOLUME="${ENSEMBLE_REDIS_VOLUME:-redisdata}"
 IMAGE="${ENSEMBLE_REDIS_IMAGE:-docker.io/library/redis:7}"
 
 # F9: refuse to replace a running container without force
-if sudo -n podman ps --format '{{.Names}}' 2>/dev/null | grep -qx redis \
+names=$(sudo -n podman ps --format "{{.Names}}") || { echo "REFUSED: cannot list containers (podman/sudo failed)" >&2; exit 1; }
+if grep -qx redis <<<"$names" \
    && [ "${ENSEMBLE_PROVISION_FORCE:-0}" != "1" ]; then
   echo "REFUSED: redis container is RUNNING; replacing it forces a" >&2
   echo "${MAXMEMORY} RDB reload (the 2026-12-02 incident class)." >&2
@@ -37,5 +38,18 @@ sleep 2
 GOT_POLICY=$(sudo -n podman exec redis redis-cli config get maxmemory-policy | tr -d '\r' | tail -1)
 GOT_MEM=$(sudo -n podman exec redis redis-cli config get maxmemory | tr -d '\r' | tail -1)
 [ "${GOT_POLICY}" = "${POLICY}" ] || { echo "FAIL: redis policy '${GOT_POLICY}' != '${POLICY}'" >&2; exit 1; }
-[ "${GOT_MEM}" != "0" ] || { echo "FAIL: redis maxmemory is unlimited (0)" >&2; exit 1; }
+# B8-C5: CONFIG GET maxmemory returns BYTES — compare numerically
+mem_to_bytes() {
+  case "$1" in
+    *gb) echo "$1" | sed 's/gb//' | awk '{printf "%d", $1 * 1073741824}' ;;
+    *g)  echo "$1" | sed 's/g//'  | awk '{printf "%d", $1 * 1073741824}' ;;
+    *mb) echo "$1" | sed 's/mb//' | awk '{printf "%d", $1 * 1048576}' ;;
+    *m)  echo "$1" | sed 's/m//'  | awk '{printf "%d", $1 * 1048576}' ;;
+    *kb) echo "$1" | sed 's/kb//' | awk '{printf "%d", $1 * 1024}' ;;
+    *k)  echo "$1" | sed 's/k//'  | awk '{printf "%d", $1 * 1024}' ;;
+    *)   echo "$1" ;;
+  esac
+}
+WANT_BYTES=$(mem_to_bytes "${MAXMEMORY}")
+[ "${GOT_MEM}" -ge "${WANT_BYTES}" ] 2>/dev/null || { echo "FAIL: redis maxmemory is ${GOT_MEM} bytes, wanted >= ${WANT_BYTES} (${MAXMEMORY})" >&2; exit 1; }
 echo "redis provisioned: maxmemory=${GOT_MEM} policy=${GOT_POLICY} port=${PORT}"

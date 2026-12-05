@@ -171,33 +171,46 @@ def _extract_token_line(path: Path) -> str | None:
 
 
 def _local_ipv4s() -> set[str]:
-    """All IPv4 addresses configured on this box's interfaces (C2:
-    on-box enumeration, not hostname DNS — a hostname lookup returns
-    one address, often loopback, and false-rejects the correct
-    machine)."""
+    """Non-loopback IPv4 addresses on this box's interfaces (C2: on-box
+    enumeration, not hostname DNS). B5: `ip -4 -o addr` output is
+    "IFNUM: IFNAME inet ADDR/LEN ..." — the interface name is parts[1],
+    the address is parts[3]. B8-C8: a failed/missing `ip` is a REFUSED
+    construction (empty set + explicit error), never a silent pass."""
     ips: set[str] = set()
     try:
-        out = subprocess.run(["ip", "-4", "-o", "addr"],
-                             capture_output=True, text=True,
-                             timeout=10).stdout
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 4 and parts[2] not in ("lo",):
-                for token in parts[3:]:
-                    if "/" in token:
-                        ips.add(token.split("/", 1)[0])
-                        break
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+        r = subprocess.run(["ip", "-4", "-o", "addr"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"REFUSED: cannot enumerate local IPs (`ip -4` failed: "
+              f"{exc})", file=sys.stderr)
+        return ips  # empty: the guard fails closed
+    if r.returncode != 0:
+        print(f"REFUSED: cannot enumerate local IPs (`ip -4` rc="
+              f"{r.returncode})", file=sys.stderr)
+        return ips
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        # "2: enp3s0 inet 192.168.1.15/24 ..."
+        if len(parts) >= 4 and parts[1] != "lo":
+            addr = parts[3].split("/", 1)[0]
+            if not addr.startswith("127."):
+                ips.add(addr)
     return ips
 
 
 def _local_matches_vm_host(vm_host: str) -> bool:
-    """F7/C2: refuse to construct on the wrong machine. The spec's
-    vm_host must be one of THIS box's actual interface addresses."""
+    """F7/C2/B1: refuse to construct on the wrong machine. Host
+    identity is (a) an exact socket.gethostname() match, or (b) a
+    non-loopback on-box IPv4. NEVER a DNS resolver call
+    resolution reopens C2); NEVER 127.0.0.0/8 (any box is localhost)."""
     if not isinstance(vm_host, str) or not vm_host.strip():
         return False
-    return vm_host.strip() in _local_ipv4s()
+    v = vm_host.strip()
+    if v.startswith("127."):
+        return False  # B5: loopback is not instance identity
+    if v == socket.gethostname():
+        return True
+    return v in _local_ipv4s()
 
 
 def main() -> None:
@@ -265,8 +278,15 @@ def main() -> None:
               f"({step['impl']}) via {step['provisioner']}")
         r = subprocess.run(["bash", str(step["provisioner"])], env=env)
         if r.returncode != 0:
-            sys.exit(f"provisioner for {step['contract']} failed "
-                     f"(rc={r.returncode}); construction aborted")
+            done = [s["contract"] for s in plan["steps"][:plan["steps"].index(step)]]
+            sys.exit(
+                f"provisioner for {step['contract']} failed "
+                f"(rc={r.returncode}). PARTIAL STATE: members "
+                f"{done or ['none']} are UP; gw.env is NOT yet "
+                f"written (no new token). Recovery: fix the "
+                f"provisioner and re-run (members not yet up are "
+                f"fresh; already-up members need --force or manual "
+                f"`sudo -n podman rm -f <name>`).")
     # gw.env: atomic 0600 write, token preserved exactly (F8)
     gw = out_dir / "gw.env"
     had_previous = gw.exists()
@@ -305,10 +325,10 @@ def main() -> None:
         sys.exit(
             "FAIL: podman-restart.service could not be enabled "
             "(sudo -n systemctl). PARTIAL STATE: all provisioned "
-            f"members are UP and {gw} is WRITTEN (token "
-            f"{'NEW — save it now' if token_is_new else 'preserved'}). "
-            "Recovery: fix systemctl manually, or re-run construction "
-            "with --force to replace the members.")
+            f"members are UP and {gw} is WRITTEN (the token is in "
+            f"that file). Recovery: run `sudo -n systemctl enable "
+            "--now podman-restart.service` manually — do NOT re-run "
+            "construction with --force (that replaces live members).")
     print(f"CONSTRUCTION COMPLETE: {plan['name']} "
           f"({len(plan['steps'])} internal members, "
           f"{len(plan['externals'])} external bindings)")

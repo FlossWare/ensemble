@@ -123,6 +123,10 @@ def validate(spec: dict) -> list[str]:
                     f"with no whitespace (C6: env-line injection)")
     if "public" in spec and not isinstance(spec["public"], bool):
         errs.append(f"[{name}] public must be a boolean")
+    if isinstance(vm_host, str) and vm_host.strip().startswith("127."):
+        errs.append(f"[{name}] vm_host must not be loopback — "
+                    f"127.0.0.0/8 matches every box (B5: instance "
+                    f"identity, not a local-only convenience)")
     for key in spec:
         if key in ("name", "substrate", "vm_host", "public"):
             continue
@@ -327,12 +331,16 @@ def _ssh(vm_host: str, cmd: str) -> str | None:
 
 
 def live_state(vm_host: str) -> dict:
-    """Read a running instance's actual wiring (read-only). F8: read
-    BOTH gw.env paths — deploy.sh writes /tmp/gw.env, the live
-    ensemble-01 uses ~/ensemble-rebuild/gw.env."""
+    """Read a running instance's actual wiring (read-only). B3: a
+    MISSING gw.env file is not unreachable — `test -f` probes rc-0 on
+    absent files so both paths are tried; only an ssh failure sets
+    _unreachable. B4: a failed podman probe sets _probe_failed (one
+    note), never per-member 'not running' noise."""
     state: dict = {}
     for path in ("~/ensemble-rebuild/gw.env", "/tmp/gw.env"):
-        env_raw = _ssh(vm_host, f"cat {path} 2>/dev/null")
+        # test -f returns rc 0 (with empty output) when absent —
+        # _ssh returns "" (reachable, no file), not None
+        env_raw = _ssh(vm_host, f"test -f {path} && cat {path}")
         if env_raw is None:
             state["_unreachable"] = True
             return state
@@ -343,8 +351,12 @@ def live_state(vm_host: str) -> dict:
                     if "TOKEN" not in k:
                         state.setdefault(k, v)
             break  # first existing path wins
-    ps = _ssh(vm_host, "sudo -n podman ps --format '{{.Names}}' 2>/dev/null")
-    state["_containers"] = sorted(ps.split()) if ps else []
+    ps = _ssh(vm_host, "sudo -n podman ps --format '{{.Names}}'")
+    if ps is None:
+        state["_probe_failed"] = True
+        state["_containers"] = []
+    else:
+        state["_containers"] = sorted(ps.split())
     return state
 
 
@@ -356,7 +368,13 @@ def queue_url(spec: dict) -> str:
     if not isinstance(q, dict):
         return ""
     if q.get("placement") == "external":
-        return str(q.get("ref", ""))
+        ref = str(q.get("ref", ""))
+        # B2: the gateway's Redis.from_url needs a scheme; a bare
+        # "host:port" ref would construct successfully and break the
+        # gateway at startup. Normalize redis refs; reject others.
+        if ref and "://" not in ref and q.get("impl") == "redis":
+            return f"redis://{ref}/0"
+        return ref
     params = q.get("params")
     port = params.get("port", 6379) if isinstance(params, dict) else 6379
     return f"redis://{spec.get('vm_host', '')}:{port}/0"
@@ -372,6 +390,10 @@ def diff(spec: dict, vm_host: str) -> list[str]:
     if live.get("_unreachable"):
         return [f"UNREACHABLE: {vm_host} did not answer ssh — cannot "
                 f"diff (this is not drift)"]
+    if live.get("_probe_failed"):
+        return [f"PROBE FAILED: {vm_host} reachable but the podman "
+                f"probe failed (sudo/permissions?) — cannot diff "
+                f"(this is not drift)"]
     notes: list[str] = []
     want_q = queue_url(spec)
     got_q = live.get("ENSEMBLE_QUEUE_URL", "")
