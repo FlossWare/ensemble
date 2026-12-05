@@ -1,0 +1,24 @@
+{
+  "routes": [
+    {"name": "cpu-embed", "type": "embed", "adapter": "native", "url": "http://localhost:8890", "internal_only": false},
+    {"name": "groq", "type": "generate", "adapter": "openai", "url": "https://api.groq.com/openai/v1", "internal_only": false,
+     "params": {"model": "llama-3.1-8b-instant"}, "credentials": ["${GROQ_API_KEY}"]},
+    {"name": "openrouter", "type": "generate", "adapter": "openai", "url": "https://openrouter.ai/api/v1", "internal_only": false,
+     "params": {"model": "meta-llama/llama-3.1-8b-instruct:free"}, "credentials": ["${OPENROUTER_API_KEY}"]},
+    {"name": "cerebras", "type": "generate", "adapter": "openai", "url": "https://api.cerebras.ai/v1", "internal_only": false,
+     "credentials": ["${CEREBRAS_API_KEY}"]},
+    {"name": "cohere", "type": "generate", "adapter": "openai", "url": "https://api.cohere.ai/compatibility/v1", "internal_only": false,
+     "credentials": ["${COHERE_API_KEY}"]},
+    {"name": "deepinfra", "type": "generate", "adapter": "openai", "url": "https://api.deepinfra.com/v1/openai", "internal_only": false,
+     "credentials": ["${DEEPINFRA_API_KEY}"]},
+    {"name": "openai", "type": "generate", "adapter": "openai", "url": "https://api.openai.com/v1", "internal_only": false,
+     "credentials": ["${OPENAI_API_KEY}"]},
+    {"name": "google", "type": "generate", "adapter": "openai", "url": "https://generativelanguage.googleapis.com/v1beta/openai", "internal_only": false,
+     "credentials": ["${GOOGLE_API_KEY}"]},
+    {"name": "nvidia", "type": "generate", "adapter": "openai", "url": "https://integrate.api.nvidia.com/v1", "internal_only": false,
+     "params": {"model": "minimaxai/minimax-m3.1-flash"}, "credentials": ["${NVIDIA_API_KEY}"]}
+  ],
+  "fallback_chains": {
+    "generate": ["groq", "openrouter", "cerebras", "cohere", "deepinfra", "openai", "google", "nvidia"]
+  }
+}
