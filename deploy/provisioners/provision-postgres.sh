@@ -3,6 +3,12 @@
 # Trust auth inside the firewall (matches the fleet's no-cred posture).
 set -euo pipefail
 
+# F9 (review): refuse to replace a RUNNING container unless forced
+if sudo -n podman ps --format '{{.Names}}' 2>/dev/null | grep -qx     && [ "${ENSEMBLE_PROVISION_FORCE:-0}" != "1" ]; then
+  echo "REFUSED:  container is RUNNING; set ENSEMBLE_PROVISION_FORCE=1 to replace." >&2
+  exit 1
+fi
+
 PORT="${ENSEMBLE_PG_PORT:-5432}"
 VOLUME="${ENSEMBLE_PG_VOLUME:-pgdata}"
 IMAGE="${ENSEMBLE_PG_IMAGE:-docker.io/library/postgres:17}"

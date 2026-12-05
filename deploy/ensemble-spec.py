@@ -8,12 +8,11 @@ running instance.
 Usage:
   ensemble-spec.py default [--name N] [--vm-host H]   # all-internal spec (today's wiring)
   ensemble-spec.py validate <spec.yaml>
-  ensemble-spec.py generate --contract c --impl i ...  # flag-driven authoring
+  ensemble-spec.py generate --binding c=impl[:placement] ...
   ensemble-spec.py diff <spec.yaml> <vm-host>          # drift vs a live instance
 """
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 from pathlib import Path
@@ -23,65 +22,87 @@ import yaml
 HERE = Path(__file__).parent
 
 # --- the known universe (validation fails loud on anything else) --------
+# Provisioners are keyed by (contract, impl) — F1: the HOW travels with
+# the REALIZATION, not the contract. An impl with no provisioner can
+# only be bound external (or is spec-only).
+
+PROVISIONERS: dict[tuple[str, str], str] = {
+    ("queue", "redis"): "provisioners/provision-redis.sh",
+    ("persistence", "postgres"): "provisioners/provision-postgres.sh",
+    ("vectors", "qdrant"): "provisioners/provision-qdrant.sh",
+    ("graph", "neo4j"): "provisioners/provision-neo4j.sh",
+    ("lexical", "opensearch"): "provisioners/provision-opensearch.sh",
+}
 
 CONTRACTS: dict[str, dict] = {
-    "queue": {
-        "impls": ["redis", "postgres"],
-        "provisioner": "provisioners/provision-redis.sh",
-    },
-    "persistence": {
-        "impls": ["postgres"],
-        "provisioner": "provisioners/provision-postgres.sh",
-    },
-    "vectors": {
-        "impls": ["qdrant", "pgvector"],
-        "provisioner": "provisioners/provision-qdrant.sh",
-    },
-    "graph": {
-        "impls": ["neo4j"],
-        "provisioner": "provisioners/provision-neo4j.sh",
-    },
-    "lexical": {
-        "impls": ["opensearch"],
-        "provisioner": "provisioners/provision-opensearch.sh",
-    },
-    "coverage": {"impls": ["lmdb", "postgres"], "provisioner": None},
-    "models": {"impls": ["gateway-routes"], "provisioner": None},
-    "feed": {"impls": ["gateway-method"], "provisioner": None},
+    "queue": {"impls": ["redis", "postgres"]},
+    "persistence": {"impls": ["postgres"]},
+    "vectors": {"impls": ["qdrant", "pgvector"]},
+    "graph": {"impls": ["neo4j"]},
+    "lexical": {"impls": ["opensearch"]},
+    "coverage": {"impls": ["lmdb", "postgres"]},
+    "models": {"impls": ["gateway-routes"]},
+    "feed": {"impls": ["gateway-method"]},
 }
+
+# contracts that construct an instance member (have at least one
+# provisioner realization)
+CONSTRUCTED = sorted({c for c, _ in PROVISIONERS})
 
 SUBSTRATES = ["vm-with-containers", "containers-on-host", "systemd-vm",
               "chroot"]
+# F7: only this substrate is implemented; others fail loud
+IMPLEMENTED_SUBSTRATES = ["vm-with-containers"]
 
-# provisioners that construct an instance member (None = spec-only
-# contract with no instance member to construct)
-CONSTRUCTED = [c for c, d in CONTRACTS.items() if d["provisioner"]]
-
-DEFAULT_PARAMS = {
-    "queue": {"impl": "redis", "params": {
-        "maxmemory": "14gb", "policy": "noeviction", "port": 6379,
-        "volume": "redisdata"}},
-    "persistence": {"impl": "postgres", "params": {
-        "port": 5432, "volume": "pgdata", "auth": "trust"}},
-    "vectors": {"impl": "qdrant", "params": {
-        "ports": [6333, 6334], "volume": "qdrantdata"}},
-    "graph": {"impl": "neo4j", "params": {
-        "ports": [7474, 7687], "volume": "neo4jdata",
-        "heap": "1g", "pagecache": "1g"}},
-    "lexical": {"impl": "opensearch", "params": {
-        "port": 9200, "volume": "osdata",
-        "java_opts": "-Xms2g -Xmx2g"}},
-    "coverage": {"impl": "lmdb", "placement": "external",
-                 "ref": "laptop-02 ledger"},
-    "models": {"impl": "gateway-routes", "params": {"routes": []}},
-    "feed": {"impl": "gateway-method"},
+# spec params -> provisioner env var, keyed by (contract, impl, param)
+# F2: these are the PREFIXED names the provisioners actually read
+PARAM_ENV: dict[tuple[str, str, str], str] = {
+    ("queue", "redis", "maxmemory"): "ENSEMBLE_REDIS_MAXMEMORY",
+    ("queue", "redis", "policy"): "ENSEMBLE_REDIS_POLICY",
+    ("queue", "redis", "port"): "ENSEMBLE_REDIS_PORT",
+    ("queue", "redis", "volume"): "ENSEMBLE_REDIS_VOLUME",
+    ("queue", "redis", "image"): "ENSEMBLE_REDIS_IMAGE",
+    ("persistence", "postgres", "port"): "ENSEMBLE_PG_PORT",
+    ("persistence", "postgres", "volume"): "ENSEMBLE_PG_VOLUME",
+    ("persistence", "postgres", "auth"): "ENSEMBLE_PG_AUTH",
+    ("persistence", "postgres", "image"): "ENSEMBLE_PG_IMAGE",
+    ("vectors", "qdrant", "http_port"): "ENSEMBLE_QDRANT_HTTP_PORT",
+    ("vectors", "qdrant", "grpc_port"): "ENSEMBLE_QDRANT_GRPC_PORT",
+    ("vectors", "qdrant", "volume"): "ENSEMBLE_QDRANT_VOLUME",
+    ("vectors", "qdrant", "image"): "ENSEMBLE_QDRANT_IMAGE",
+    ("graph", "neo4j", "volume"): "ENSEMBLE_NEO4J_VOLUME",
+    ("graph", "neo4j", "heap"): "ENSEMBLE_NEO4J_HEAP",
+    ("graph", "neo4j", "pagecache"): "ENSEMBLE_NEO4J_PAGECACHE",
+    ("graph", "neo4j", "image"): "ENSEMBLE_NEO4J_IMAGE",
+    ("lexical", "opensearch", "port"): "ENSEMBLE_OS_PORT",
+    ("lexical", "opensearch", "volume"): "ENSEMBLE_OS_VOLUME",
+    ("lexical", "opensearch", "java_opts"): "ENSEMBLE_OS_JAVA_OPTS",
+    ("lexical", "opensearch", "image"): "ENSEMBLE_OS_IMAGE",
 }
+
+DEFAULT_PARAMS: dict[tuple[str, str], dict] = {
+    ("queue", "redis"): {
+        "maxmemory": "14gb", "policy": "noeviction", "port": 6379,
+        "volume": "redisdata"},
+    ("persistence", "postgres"): {
+        "port": 5432, "volume": "pgdata", "auth": "trust"},
+    ("vectors", "qdrant"): {
+        "http_port": 6333, "grpc_port": 6334, "volume": "qdrantdata"},
+    ("graph", "neo4j"): {
+        "volume": "neo4jdata", "heap": "1g", "pagecache": "1g"},
+    ("lexical", "opensearch"): {
+        "port": 9200, "volume": "osdata",
+        "java_opts": "-Xms2g -Xmx2g"},
+}
+
+ALLOWED_BINDING_KEYS = {"impl", "placement", "params", "ref"}
 
 
 # --- validation ---------------------------------------------------------
 
 def validate(spec: dict) -> list[str]:
-    """Return a list of errors (empty = valid). Fails loud, never throws."""
+    """Return a list of errors (empty = valid). Fails loud, never throws
+    (F3: guarded against non-dict spec values)."""
     errs: list[str] = []
     if not isinstance(spec, dict):
         return ["spec is not a mapping"]
@@ -89,52 +110,118 @@ def validate(spec: dict) -> list[str]:
     sub = spec.get("substrate")
     if sub not in SUBSTRATES:
         errs.append(f"[{name}] substrate {sub!r} not in {SUBSTRATES}")
+    elif sub not in IMPLEMENTED_SUBSTRATES:
+        errs.append(f"[{name}] substrate {sub!r} is valid but NOT yet "
+                    f"implemented; implemented: {IMPLEMENTED_SUBSTRATES}")
+    if not spec.get("vm_host"):
+        errs.append(f"[{name}] vm_host is required (F7: derived URLs "
+                    f"need it; construction must match it)")
     for key in spec:
         if key in ("name", "substrate", "vm_host", "public"):
             continue
         if key not in CONTRACTS:
             errs.append(f"[{name}] unknown contract {key!r}; "
                         f"known: {sorted(CONTRACTS)}")
+    # F4: every constructible contract must be present (hand-authored
+    # specs cannot silently omit a member that then gets default-built)
+    for contract in CONSTRUCTED:
+        if contract not in spec:
+            errs.append(f"[{name}] constructible contract {contract!r} "
+                        f"is missing; every member must be declared "
+                        f"(internal or external)")
     for contract, binding in spec.items():
         if contract not in CONTRACTS:
             continue
         if not isinstance(binding, dict):
             errs.append(f"[{name}.{contract}] binding is not a mapping")
             continue
+        # F4: reject unknown keys inside a binding (catches typos like
+        # 'placment')
+        unknown_keys = set(binding) - ALLOWED_BINDING_KEYS
+        if unknown_keys:
+            errs.append(f"[{name}.{contract}] unknown binding keys "
+                        f"{sorted(unknown_keys)}; allowed: "
+                        f"{sorted(ALLOWED_BINDING_KEYS)}")
         impl = binding.get("impl")
         known = CONTRACTS[contract]["impls"]
         if impl not in known:
             errs.append(f"[{name}.{contract}] unknown impl {impl!r}; "
                         f"realizations: {known}")
             continue
-        placement = binding.get("placement", "internal")
+        placement = binding.get("placement")
         if placement not in ("internal", "external"):
             errs.append(f"[{name}.{contract}] placement {placement!r} "
-                        f"must be internal|external")
+                        f"must be internal|external (missing = error; "
+                        f"be explicit)")
+            continue
         ref = binding.get("ref")
-        if placement == "external" and not ref:
-            errs.append(f"[{name}.{contract}] external placement "
-                        f"requires ref")
-        if placement == "internal" and ref:
-            errs.append(f"[{name}.{contract}] internal placement must "
-                        f"not carry ref (members are constructed, "
-                        f"not referenced)")
-        params = binding.get("params")
-        if params is not None and not isinstance(params, dict):
-            errs.append(f"[{name}.{contract}] params must be a mapping")
-    # models route-table shape
-    routes = (spec.get("models", {}).get("params", {}) or {}).get("routes")
-    if routes is not None:
-        if not isinstance(routes, list):
-            errs.append(f"[{name}.models] params.routes must be a list")
+        if placement == "external":
+            if not ref:
+                errs.append(f"[{name}.{contract}] external placement "
+                            f"requires ref")
+            elif isinstance(ref, str) and ref.strip().upper().startswith(
+                    "TODO"):
+                errs.append(f"[{name}.{contract}] ref is a TODO "
+                            f"placeholder; set a real reference")
         else:
-            for i, r in enumerate(routes):
-                if not isinstance(r, dict) or not (
-                        r.get("name") and r.get("url") and r.get("type")):
-                    errs.append(f"[{name}.models] route[{i}] needs "
-                                f"name+url+type")
-                elif spec.get("public") and r.get("internal_only"):
-                    errs.append(f"[{name}.models] route "
+            if ref:
+                errs.append(f"[{name}.{contract}] internal placement "
+                            f"must not carry ref (members are "
+                            f"constructed, not referenced)")
+            # F1: an internal CONSTRUCTIBLE binding must have a
+            # provisioner for its impl — postgres-queue/pgvector are
+            # external-only until their provisioners exist. Spec-only
+            # contracts (models/feed/coverage) have no instance member
+            # and are exempt (review noise table: "do not block on
+            # models/feed").
+            if contract in CONSTRUCTED \
+                    and (contract, impl) not in PROVISIONERS:
+                errs.append(
+                    f"[{name}.{contract}] impl {impl!r} has no "
+                    f"provisioner and cannot be constructed internally; "
+                    f"bind it external or implement its provisioner")
+        params = binding.get("params")
+        if params is not None:
+            if not isinstance(params, dict):
+                errs.append(f"[{name}.{contract}] params must be a "
+                            f"mapping")
+            elif placement == "internal" and contract in CONSTRUCTED:
+                # F5: params of a constructed member must all be
+                # mappable for THIS impl — an impl switch that kept the
+                # old realization's params fails loud here
+                for pkey in params:
+                    if (contract, impl, pkey) not in PARAM_ENV:
+                        allowed = sorted(
+                            k[2] for k in PARAM_ENV
+                            if k[0] == contract and k[1] == impl)
+                        errs.append(
+                            f"[{name}.{contract}] param {pkey!r} has no "
+                            f"env mapping for impl {impl!r}; allowed: "
+                            f"{allowed}")
+    # models route-table shape (F3: guarded — a string/null models
+    # binding is an error, not a crash)
+    models = spec.get("models")
+    if models is not None:
+        if not isinstance(models, dict):
+            errs.append(f"[{name}.models] binding must be a mapping")
+        else:
+            params = models.get("params")
+            routes = params.get("routes") if isinstance(params,
+                                                        dict) else None
+            if routes is not None:
+                if not isinstance(routes, list):
+                    errs.append(f"[{name}.models] params.routes must be "
+                                f"a list")
+                else:
+                    for i, r in enumerate(routes):
+                        if not isinstance(r, dict) or not (
+                                r.get("name") and r.get("url")
+                                and r.get("type")):
+                            errs.append(f"[{name}.models] route[{i}] "
+                                        f"needs name+url+type")
+                        elif spec.get("public") and r.get("internal_only"):
+                            errs.append(
+                                f"[{name}.models] route "
                                 f"{r.get('name')!r} is internal_only "
                                 f"but the spec declares public")
     return errs
@@ -151,24 +238,26 @@ def default_spec(name: str = "ensemble-01",
         "substrate": "vm-with-containers",
         "vm_host": vm_host,
     }
-    for contract, d in DEFAULT_PARAMS.items():
-        binding = {"impl": d["impl"]}
-        if "placement" in d:
-            binding["placement"] = d["placement"]
-        if "params" in d:
-            binding["params"] = dict(d["params"])
-        if "ref" in d:
-            binding["ref"] = d["ref"]
-        if "placement" not in binding:
-            binding["placement"] = "internal"
-        spec[contract] = binding
+    for contract in CONSTRUCTED:
+        impl = next(i for (c, i) in DEFAULT_PARAMS if c == contract)
+        spec[contract] = {
+            "impl": impl,
+            "placement": "internal",
+            "params": dict(DEFAULT_PARAMS[(contract, impl)]),
+        }
+    spec["coverage"] = {"impl": "lmdb", "placement": "external",
+                        "ref": "laptop-02 ledger"}
+    spec["models"] = {"impl": "gateway-routes", "placement": "internal",
+                      "params": {"routes": []}}
+    spec["feed"] = {"impl": "gateway-method", "placement": "internal"}
     return spec
 
 
 def generate_spec(overrides: list[tuple[str, str, str]], vm_host: str,
                   name: str) -> dict:
-    """Flag-driven authoring: --contract c --impl i [--placement p] triples
-    layered over the default. overrides = [(contract, impl, placement)]."""
+    """Flag-driven authoring over the default. F5: an impl switch
+    REPLACES params with the new impl's defaults (never keeps the old
+    realization's params)."""
     spec = default_spec(name, vm_host)
     for contract, impl, placement in overrides:
         if contract not in CONTRACTS:
@@ -178,11 +267,17 @@ def generate_spec(overrides: list[tuple[str, str, str]], vm_host: str,
             sys.exit(f"unknown impl {impl!r} for {contract}; "
                      f"realizations: {CONTRACTS[contract]['impls']}")
         binding = spec[contract]
+        old_impl = binding.get("impl")
         binding["impl"] = impl
         binding["placement"] = placement
-        if placement == "internal":
-            binding.pop("ref", None)
-        elif "ref" not in binding:
+        binding.pop("ref", None)
+        # F5: impl switch replaces params wholesale — the new impl's
+        # defaults if they exist, else empty (NEVER the old
+        # realization's params)
+        if old_impl != impl:
+            binding["params"] = dict(
+                DEFAULT_PARAMS.get((contract, impl), {}))
+        if placement == "external":
             binding["ref"] = f"TODO: set ref for external {contract}"
     return spec
 
@@ -190,57 +285,79 @@ def generate_spec(overrides: list[tuple[str, str, str]], vm_host: str,
 # --- drift detection ----------------------------------------------------
 
 def _ssh(vm_host: str, cmd: str) -> str:
-    r = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", f"fedora@{vm_host}", cmd],
-        capture_output=True, text=True, timeout=30)
-    return r.stdout if r.returncode == 0 else ""
+    try:
+        r = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", f"fedora@{vm_host}", cmd],
+            capture_output=True, text=True, timeout=30)
+        return r.stdout if r.returncode == 0 else ""
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
 
 
 def live_state(vm_host: str) -> dict:
-    """Read a running instance's actual wiring (read-only)."""
+    """Read a running instance's actual wiring (read-only). F8: read
+    BOTH gw.env paths — deploy.sh writes /tmp/gw.env, the live
+    ensemble-01 uses ~/ensemble-rebuild/gw.env."""
     state: dict = {}
-    env_raw = _ssh(vm_host, "cat ~/ensemble-rebuild/gw.env 2>/dev/null")
-    for line in env_raw.splitlines():
-        if "=" in line and not line.startswith("#"):
-            k, v = line.split("=", 1)
-            if "TOKEN" not in k:
-                state[k] = v
+    for path in ("~/ensemble-rebuild/gw.env", "/tmp/gw.env"):
+        env_raw = _ssh(vm_host, f"cat {path} 2>/dev/null")
+        if env_raw:
+            for line in env_raw.splitlines():
+                if "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    if "TOKEN" not in k:
+                        state.setdefault(k, v)
+            break  # first existing path wins
     ps = _ssh(vm_host, "sudo -n podman ps --format '{{.Names}}' 2>/dev/null")
     state["_containers"] = sorted(ps.split())
     return state
+
+
+def queue_url(spec: dict) -> str:
+    """F6: derive the queue URL from placement + impl + port. External
+    queues use their ref; internal redis uses vm_host:port."""
+    q = spec.get("queue", {})
+    if not isinstance(q, dict):
+        return ""
+    if q.get("placement") == "external":
+        return str(q.get("ref", ""))
+    port = (q.get("params") or {}).get("port", 6379)
+    return f"redis://{spec.get('vm_host', '')}:{port}/0"
 
 
 def diff(spec: dict, vm_host: str) -> list[str]:
     """Compare a spec against a live instance. Returns drift notes."""
     live = live_state(vm_host)
     notes: list[str] = []
-    host = spec.get("vm_host", "")
-    # queue binding vs live ENSEMBLE_QUEUE_URL
+    want_q = queue_url(spec)
+    got_q = live.get("ENSEMBLE_QUEUE_URL", "")
+    if got_q and want_q and got_q != want_q:
+        notes.append(f"queue: spec wants {want_q}, live has {got_q}")
     q = spec.get("queue", {})
-    if q.get("placement") == "internal" and q.get("impl") == "redis":
-        want = f"redis://{host}:6379/0"
-        got = live.get("ENSEMBLE_QUEUE_URL", "")
-        if got and got != want:
-            notes.append(f"queue: spec wants {want}, live has {got}")
-        if "redis" not in live.get("_containers", []):
-            notes.append("queue: spec says internal redis but the "
-                         "container is not running")
+    if (isinstance(q, dict) and q.get("placement") == "internal"
+            and q.get("impl") == "redis"
+            and "redis" not in live.get("_containers", [])):
+        notes.append("queue: spec says internal redis but the "
+                     "container is not running")
     for c in CONSTRUCTED:
         binding = spec.get(c, {})
+        if not isinstance(binding, dict):
+            continue
         if binding.get("placement") == "internal":
-            member = {"queue": "redis", "persistence": "postgres",
-                      "vectors": "qdrant", "graph": "neo4j",
-                      "lexical": "opensearch"}[c]
+            member = binding.get("impl")
             if member not in live.get("_containers", []):
-                notes.append(f"{c}: spec says internal {member} but the "
-                             f"container is not running")
-    for k in ("ENSEMBLE_ENTITY_LINK",):
-        if k in live and live[k] == "1" and "entity_link" not in str(spec):
-            notes.append(f"live flag {k}=1 is not represented in the spec")
+                notes.append(f"{c}: spec says internal {member} but "
+                             f"the container is not running")
     return notes
 
 
 # --- CLI ----------------------------------------------------------------
+
+def _opt(argv: list[str], flag: str, default: str) -> str:
+    if flag in argv and argv.index(flag) + 1 < len(argv):
+        return argv[argv.index(flag) + 1]
+    return default
+
 
 def main() -> None:
     argv = sys.argv[1:]
@@ -251,8 +368,8 @@ def main() -> None:
     if cmd == "default":
         name = _opt(argv, "--name", "ensemble-01")
         host = _opt(argv, "--vm-host", "192.168.1.71")
-        spec = default_spec(name, host)
-        print(yaml.safe_dump(spec, sort_keys=False), end="")
+        print(yaml.safe_dump(default_spec(name, host), sort_keys=False),
+              end="")
         return
     if cmd == "validate":
         if len(argv) < 2:
@@ -272,8 +389,7 @@ def main() -> None:
         name = _opt(argv, "--name", "ensemble-01")
         i = 1
         while i < len(argv):
-            if argv[i] == "--binding":
-                # --binding contract=impl[:placement]
+            if argv[i] == "--binding" and i + 1 < len(argv):
                 try:
                     c, rest = argv[i + 1].split("=", 1)
                     if ":" in rest:
@@ -281,7 +397,7 @@ def main() -> None:
                     else:
                         impl, placement = rest, "internal"
                     overrides.append((c, impl, placement))
-                except (IndexError, ValueError):
+                except ValueError:
                     sys.exit("--binding contract=impl[:placement]")
                 i += 2
             else:
@@ -311,11 +427,7 @@ def main() -> None:
             sys.exit(2)
         print("NO DRIFT: live instance matches the spec")
         return
-    sys.exit(f"unknown command {cmd!r}; see usage in --help/docstring")
-
-
-def _opt(argv: list[str], flag: str, default: str) -> str:
-    return argv[argv.index(flag) + 1] if flag in argv else default
+    sys.exit(f"unknown command {cmd!r}; see usage in docstring")
 
 
 if __name__ == "__main__":

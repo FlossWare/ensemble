@@ -3,6 +3,12 @@
 # No auth inside the firewall; 1g heap + 1g pagecache (VM-sized).
 set -euo pipefail
 
+# F9 (review): refuse to replace a RUNNING container unless forced
+if sudo -n podman ps --format '{{.Names}}' 2>/dev/null | grep -qx     && [ "${ENSEMBLE_PROVISION_FORCE:-0}" != "1" ]; then
+  echo "REFUSED:  container is RUNNING; set ENSEMBLE_PROVISION_FORCE=1 to replace." >&2
+  exit 1
+fi
+
 VOLUME="${ENSEMBLE_NEO4J_VOLUME:-neo4jdata}"
 IMAGE="${ENSEMBLE_NEO4J_IMAGE:-docker.io/library/neo4j:community}"
 HEAP="${ENSEMBLE_NEO4J_HEAP:-1g}"
@@ -16,7 +22,12 @@ sudo -n podman run -d --replace --name neo4j --restart always \
   "${IMAGE}"
 
 sleep 5
+for i in $(seq 1 20); do
+  sudo -n podman exec neo4j cypher-shell -a neo4j://localhost:7687 \
+    "RETURN 1" >/dev/null 2>&1 && break
+  sleep 3
+done
 sudo -n podman exec neo4j cypher-shell -a neo4j://localhost:7687 \
   "RETURN 1" >/dev/null 2>&1 \
-  || echo "WARN: neo4j slow to start (auth=none check skipped)"
+  || { echo "FAIL: neo4j not ready after 60s" >&2; exit 1; }
 echo "neo4j provisioned: heap=${HEAP} pagecache=${PAGECACHE}"

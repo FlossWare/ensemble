@@ -2,6 +2,12 @@
 # provision-qdrant.sh — vectors (qdrant) realization provisioner.
 set -euo pipefail
 
+# F9 (review): refuse to replace a RUNNING container unless forced
+if sudo -n podman ps --format '{{.Names}}' 2>/dev/null | grep -qx     && [ "${ENSEMBLE_PROVISION_FORCE:-0}" != "1" ]; then
+  echo "REFUSED:  container is RUNNING; set ENSEMBLE_PROVISION_FORCE=1 to replace." >&2
+  exit 1
+fi
+
 VOLUME="${ENSEMBLE_QDRANT_VOLUME:-qdrantdata}"
 IMAGE="${ENSEMBLE_QDRANT_IMAGE:-docker.io/qdrant/qdrant:1.15}"
 # ports fixed by the vectordb contract client defaults

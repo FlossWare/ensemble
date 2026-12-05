@@ -1,55 +1,51 @@
 name: ensemble-01
 substrate: vm-with-containers
 vm_host: 192.168.1.71
+graph:
+  impl: neo4j
+  placement: internal
+  params:
+    volume: neo4jdata
+    heap: 1g
+    pagecache: 1g
+lexical:
+  impl: opensearch
+  placement: internal
+  params:
+    port: 9200
+    volume: osdata
+    java_opts: -Xms2g -Xmx2g
+persistence:
+  impl: postgres
+  placement: internal
+  params:
+    port: 5432
+    volume: pgdata
+    auth: trust
 queue:
   impl: redis
+  placement: internal
   params:
     maxmemory: 14gb
     policy: noeviction
     port: 6379
     volume: redisdata
-  placement: internal
-persistence:
-  impl: postgres
-  params:
-    port: 5432
-    volume: pgdata
-    auth: trust
-  placement: internal
 vectors:
   impl: qdrant
+  placement: internal
   params:
-    ports:
-    - 6333
-    - 6334
+    http_port: 6333
+    grpc_port: 6334
     volume: qdrantdata
-  placement: internal
-graph:
-  impl: neo4j
-  params:
-    ports:
-    - 7474
-    - 7687
-    volume: neo4jdata
-    heap: 1g
-    pagecache: 1g
-  placement: internal
-lexical:
-  impl: opensearch
-  params:
-    port: 9200
-    volume: osdata
-    java_opts: -Xms2g -Xmx2g
-  placement: internal
 coverage:
   impl: lmdb
   placement: external
   ref: laptop-02 ledger
 models:
   impl: gateway-routes
+  placement: internal
   params:
     routes: []
-  placement: internal
 feed:
   impl: gateway-method
   placement: internal
