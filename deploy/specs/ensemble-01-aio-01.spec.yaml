@@ -8,7 +8,7 @@
 # MAC 52:54:00:a1:0a:01 → dnsmasq 192.168.1.76
 
 name: ensemble-01-aio-01
-substrate: vm-with-containers
+substrate: systemd-vm
 vm_host: 192.168.1.76
 
 # --- in the VM (the instance's private members) ---

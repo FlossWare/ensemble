@@ -39,10 +39,16 @@ CONTRACTS: dict[str, dict] = {
     "persistence": {"impls": ["postgres"]},
     "vectors": {"impls": ["qdrant", "pgvector"]},
     "graph": {"impls": ["neo4j"]},
-    "lexical": {"impls": ["opensearch"]},
+    "lexical": {"impls": ["opensearch", "tantivy"]},
     "coverage": {"impls": ["lmdb", "postgres"]},
     "models": {"impls": ["gateway-routes"]},
     "feed": {"impls": ["gateway-method"]},
+    # engine services (spec-only contracts: no provisioner needed —
+    # they deploy as systemd units, not containers)
+    "learning": {"impls": ["ensemble-learning"]},
+    "memory": {"impls": ["ensemble-memory"]},
+    "compression": {"impls": ["ensemble-compression"]},
+    "workers": {"impls": ["ensemble-workers"]},
 }
 
 # contracts that construct an instance member (have at least one
