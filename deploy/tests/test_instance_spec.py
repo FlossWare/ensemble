@@ -214,7 +214,8 @@ def test_f5_impl_switch_replaces_params():
     """F5 regression: switching impl does not keep the old realization's
     params."""
     spec = generate_spec([("vectors", "pgvector", "external")],
-                         "10.0.0.9", "test-01")
+                         "10.0.0.9", "test-01",
+                         {"vectors": "pg.example:5432/db"})
     assert spec["vectors"]["impl"] == "pgvector"
     assert "volume" not in spec["vectors"].get("params", {}), \
         "pgvector kept qdrant's volume param"
@@ -311,7 +312,8 @@ def test_parity_committed_spec_equals_default():
     committed = (HERE / "specs" /
                  "ensemble-01.spec.yaml").read_text()
     import yaml
-    assert yaml.safe_load(committed) == default_spec(), \
+    assert yaml.safe_load(committed) == default_spec(
+        "ensemble-01", "192.168.1.71"), \
         "specs/ensemble-01.spec.yaml diverged from default_spec()"
 
 
@@ -528,5 +530,10 @@ def test_construction_plan_requires_embed_route():
     spec.loader.exec_module(ec)
     plan = ec.construction_plan(
         {"name": "x", "vm_host": "1.2.3.4",
-         "models": {"params": {"routes": []}}})
+         "models": {"params": {"routes": []}},
+         "queue": {"impl": "redis", "placement": "internal"},
+         "persistence": {"impl": "postgres", "placement": "internal"},
+         "vectors": {"impl": "qdrant", "placement": "internal"},
+         "graph": {"impl": "neo4j", "placement": "internal"},
+         "lexical": {"impl": "opensearch", "placement": "internal"}})
     assert plan["env"]["ENSEMBLE_EMBED_URL"] is None

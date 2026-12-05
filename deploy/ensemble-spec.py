@@ -121,6 +121,8 @@ def validate(spec: dict) -> list[str]:
             c in vm_host for c in (" ", "\n", "\r", "\t")):
         errs.append(f"[{name}] vm_host must be a single-line string "
                     f"with no whitespace (C6: env-line injection)")
+    if "public" in spec and not isinstance(spec["public"], bool):
+        errs.append(f"[{name}] public must be a boolean")
     for key in spec:
         if key in ("name", "substrate", "vm_host", "public"):
             continue
@@ -237,8 +239,6 @@ def validate(spec: dict) -> list[str]:
                                 f"[{name}.models] route "
                                 f"{r.get('name')!r} is internal_only "
                                 f"but the spec declares public")
-            if not isinstance(spec.get("public", False), bool):
-                errs.append(f"[{name}] public must be a boolean")
     return errs
 
 
@@ -268,8 +268,12 @@ def default_spec(name: str = "ensemble-01",
         }
     spec["coverage"] = {"impl": "lmdb", "placement": "external",
                         "ref": "laptop-02 ledger"}
-    spec["models"] = {"impl": "gateway-routes", "placement": "internal",
-                      "params": {"routes": []}}
+    spec["models"] = {
+        "impl": "gateway-routes", "placement": "internal",
+        "params": {"routes": [
+            {"name": "embed-gpu", "type": "embed",
+             "url": "http://192.168.1.21:8770",
+             "adapter": "native"}]}}
     spec["feed"] = {"impl": "gateway-method", "placement": "internal"}
     return spec
 
